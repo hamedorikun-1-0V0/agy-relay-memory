@@ -1,13 +1,14 @@
 // Detached Relay Worker — Spawns a Clean Cascade Window & Seeds Zero-Summary Handoff
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
 import crypto from 'node:crypto';
 import { blockedDrafts, draftDirectory } from './drafts.mjs';
 import { verifyDelivery } from './progress.mjs';
 import {
   AGY_ROOT,
   STATE_ROOT,
+  resolveCdpPortFile,
+  acquireInflightLock,
   loadConfig,
   loadSessionMeta,
   saveSessionMeta,
@@ -22,19 +23,6 @@ import {
 } from './core.mjs';
 
 const LOG_FILE = path.join(STATE_ROOT, 'relay-worker.log');
-function resolveCdpPortFile() {
-  if (process.env.AGY_CDP_PORT_FILE) return path.resolve(process.env.AGY_CDP_PORT_FILE);
-  if (process.platform === 'win32') {
-    const appData = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
-    return path.join(appData, 'Antigravity', 'DevToolsActivePort');
-  }
-  if (process.platform === 'darwin') {
-    return path.join(os.homedir(), 'Library', 'Application Support', 'Antigravity', 'DevToolsActivePort');
-  }
-  const xdgConfig = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
-  return path.join(xdgConfig, 'Antigravity', 'DevToolsActivePort');
-}
-const CDP_PORT_FILE = resolveCdpPortFile();
 
 function log(msg, extra = null) {
   const line = `[${new Date().toISOString()}] ${msg}${extra ? ' ' + JSON.stringify(extra) : ''}\n`;
@@ -73,8 +61,9 @@ async function retryShort(label, fn, shouldRetry, delays = [350, 900]) {
 
 // Switch any Electron renderer window currently viewing `/c/<sourceConvId>` onto `/c/<newCascadeId>` via SPA router (zero white-screen reload)
 async function focusNewWindowViaCdp(sourceConvId, newCascadeId, projectId = '') {
-  if (!fs.existsSync(CDP_PORT_FILE)) return { switched: 0, reason: 'no_devtools_port_file' };
-  const port = Number(fs.readFileSync(CDP_PORT_FILE, 'utf8').split(/\r?\n/)[0]);
+  const cdpPortFile = resolveCdpPortFile();
+  if (!fs.existsSync(cdpPortFile)) return { switched: 0, reason: 'no_devtools_port_file' };
+  const port = Number(fs.readFileSync(cdpPortFile, 'utf8').split(/\r?\n/)[0]);
   if (!Number.isInteger(port) || port <= 0 || port >= 65536) return { switched: 0, reason: 'invalid_port' };
 
   const targets = await fetch(`http://127.0.0.1:${port}/json/list`, {
@@ -190,13 +179,27 @@ export function saveRelayDocuments(sourceConvId,nextWindow,documents,config) {
   const transcript=make('',documents.handoffText+(draftIndex?'\n\n'+draftIndex:'')),notes=make('.notes',documents.notesText);
   if(!transcript.length||!notes.length)throw Error('交接材料为空，未发送');
   const pages=[...transcript,...notes];
-  for(const p of pages.toReversed()){
-    const suffix=crypto.randomUUID(),temp=p.path+'.tmp-'+suffix;
-    fs.writeFileSync(temp,p.body,{encoding:'utf8',flag:'wx'});
-    try{
-      if(fs.existsSync(p.path))fs.copyFileSync(p.path,p.path+'.before-'+suffix,fs.constants.COPYFILE_EXCL);
-      fs.renameSync(temp,p.path);
-    }finally{if(fs.existsSync(temp))fs.unlinkSync(temp)}
+  const backups=[];
+  try {
+    for(const p of pages.toReversed()){
+      const suffix=crypto.randomUUID(),temp=p.path+'.tmp-'+suffix,backup=p.path+'.before-'+suffix;
+      fs.writeFileSync(temp,p.body,{encoding:'utf8',flag:'wx',mode:0o600});
+      try{
+        if(fs.existsSync(p.path)){
+          fs.copyFileSync(p.path,backup,fs.constants.COPYFILE_EXCL);
+          backups.push({target:p.path,backup});
+        }
+        fs.renameSync(temp,p.path);
+      }finally{if(fs.existsSync(temp))fs.unlinkSync(temp)}
+    }
+  } catch (err) {
+    for (const b of backups.toReversed()) {
+      try { if (fs.existsSync(b.backup)) fs.renameSync(b.backup, b.target); } catch {}
+    }
+    throw err;
+  }
+  for (const b of backups) {
+    try { fs.rmSync(b.backup, { force: true }); } catch {}
   }
   const handoffArchivePath=transcript[0].path;
   const notesPaths=notes.map(n=>n.path);
@@ -215,12 +218,8 @@ export async function runRelay(source, trigger = 'model', { callLsRpc = hostRpc,
     throw new Error('无效的源会话 ID');
   }
 
-  const lockFile = path.join(STATE_ROOT, `relay-inflight-${sourceConvId}.lock`);
-  fs.mkdirSync(STATE_ROOT, { recursive: true });
-  try {
-    fs.writeFileSync(lockFile, String(process.pid), { flag: 'wx' });
-  } catch (err) {
-    if (err.code !== 'EEXIST') throw err;
+  const lock = acquireInflightLock(sourceConvId);
+  if (!lock.acquired) {
     log('SKIP: relay already in flight for sourceConvId', { sourceConvId });
     return;
   }
@@ -474,7 +473,7 @@ export async function runRelay(source, trigger = 'model', { callLsRpc = hostRpc,
     log('FAILED relay worker', { sourceConvId, trigger, error: err?.stack || String(err) });
     throw err;
   } finally {
-    try { fs.rmSync(lockFile, { force: true }); } catch {}
+    lock.release();
   }
 }
 

@@ -2,11 +2,12 @@
 // a link from an arbitrary payload or a quoted message. Preserve the preview.
 import {readFileSync,realpathSync} from 'node:fs'
 import {join,relative} from 'node:path'
-import {core,digest} from './source.mjs'
+import {core,digest,failure} from './source.mjs'
 const head="The tool's output was truncated due to being too long. You can find the full output in a file at "
 const saved='The output was large and was saved to: '
 const marker='Here is a preview with the middle of the output truncated:\n'
 const normalized=s=>s.replaceAll('\\','/')
+const samePath=(a,b)=>process.platform==='win32'?a.toLowerCase()===b.toLowerCase():a===b
 
 export function attachment(item,ownerStep) {
   if(!Number.isSafeInteger(ownerStep)||ownerStep<0)return null
@@ -22,16 +23,24 @@ export function attachment(item,ownerStep) {
   const url=body.slice(tag.length).split(/\r?\n/,1)[0].replace(/\.$/,'')
   const local=join(item.sid,'.system_generated','steps',String(ownerStep),'output.txt')
   const file=join(core.BRAIN_DIR,local)
-  if(url!=='file:///'+normalized(file).replace(/^\/+/,''))return null
+  const expectedUrl='file:///'+normalized(file).replace(/^\/+/,'')
+  if(!samePath(url,expectedUrl))return null
   return {step:ownerStep,hasPreview:tag===head}
 }
 
 export function readAttachment(parent) {
   const info=parent.file
   if(!info || !/^[0-9a-f-]{36}$/.test(parent.sid)||!Number.isSafeInteger(info.step))throw Error('该步没有已核对位置的外部输出')
-  const path=join(parent.sid,'.system_generated','steps',String(info.step),'output.txt')
-  const target=realpathSync(join(core.BRAIN_DIR,path))
-  if(relative(realpathSync(core.BRAIN_DIR),target)!==path)throw Error('外部文件位置不一致')
+  const relPath=join(parent.sid,'.system_generated','steps',String(info.step),'output.txt')
+  let target,brainRoot
+  try {
+    target=realpathSync(join(core.BRAIN_DIR,relPath))
+    brainRoot=realpathSync(core.BRAIN_DIR)
+  } catch (err) {
+    if (err?.code==='ENOENT') failure('NO_ARTIFACT','外部输出文件不存在或已被清理')
+    throw err
+  }
+  if(!samePath(relative(brainRoot,target),relPath))throw Error('外部文件位置不一致')
   const bytes=readFileSync(target)
   const value=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes)
   let verification='location-only'

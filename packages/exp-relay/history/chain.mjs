@@ -1,9 +1,10 @@
 // Chain search keeps the installed matcher and ordering by default. The
 // explicit field modes address individual calls instead of synthesized rows.
 import {Corpus} from './records.mjs'
-import {core,digest,summary,failure} from './source.mjs'
+import {digest,summary,failure} from './source.mjs'
 import {anchor,extraPositions,navigation} from './positions.mjs'
 import {changeText} from './users.mjs'
+import {readChanges} from './changes.mjs'
 import {openRef,renderRead} from './reader.mjs'
 const flat=s=>String(s??'').replace(/\s+/gu,' ').trim()
 const lower=s=>String(s??'').toLowerCase()
@@ -173,7 +174,7 @@ export function searchChain(c,args) {
     notes.push('未找到匹配项。未自动放宽条件。跨任务可用 chat_history.search。')
     if(terms.length>1)notes.push('同范围各词命中 '+stats.map(s=>s.word+'='+s.n+(s.examples.length?' ('+s.examples.join('、')+')':'')).join('，')+'。可用 match=any 分开查。')
   } else notes.push('原样复制 ref 给 history(action="read") 或 chat_history.read。不同字段分别核对。')
-  const changes=hits.some(x=>x.item.role==='user')?core.readRevokes(base):null
+  const changes=hits.some(x=>x.item.role==='user')?readChanges(base):null
   if(changes)notes.push('核对用户是否改口可在 read 加 context="users"。')
   const title=selected.length===1?selected[0].name:selected[0].name+'..'+selected.at(-1).name
   const identity=[base,selected.map(n=>n.s.id),query,role,tool,path,field,args.key,match,prefer,through,

@@ -1,17 +1,39 @@
-// Read the active trajectory. No writes, no RPCs and no dependency on a pilot list.
+// Read the active trajectory. No writes, no RPCs and no dependency on relay write/RPC modules.
 import fs from 'node:fs'
 import path from 'node:path'
 import {createHash} from 'node:crypto'
-import * as core from '../core.mjs'
-export {core}
+import {BRAIN_DIR,sessionDirOf,loadSessionMeta,clip} from '../lib/paths.mjs'
+import {parseWindowRows} from '../lib/transcript.mjs'
+import {resolveHistoryChain} from '../lib/lineage.mjs'
+
+export const core={BRAIN_DIR,sessionDirOf,loadSessionMeta,clip,parseWindowRows,resolveHistoryChain}
 export const digest=raw=>createHash('sha256').update(raw).digest('hex')
 export const UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/
+const sameRelPath=(a,b)=>process.platform==='win32'?a.toLowerCase()===b.toLowerCase():a===b
+
 export function decode(v){
   if(typeof v!=='string')return v
   try{return JSON.parse(v)}catch{return v}
 }
 export function failure(code,msg){throw Object.assign(Error(msg),{code})}
+
+let _dirCache={dir:'',mtimeNs:-1n,ids:[],shortFn:null}
+function refreshDirCache(){
+  try{
+    const st=fs.statSync(BRAIN_DIR,{bigint:true})
+    if(_dirCache.dir===BRAIN_DIR&&_dirCache.mtimeNs===st.mtimeNs)return _dirCache
+    const ids=fs.readdirSync(BRAIN_DIR,{withFileTypes:true})
+      .filter(x=>x.isDirectory()&&UUID.test(x.name))
+      .map(x=>x.name)
+    _dirCache={dir:BRAIN_DIR,mtimeNs:st.mtimeNs,ids,shortFn:null}
+    return _dirCache
+  }catch{
+    return {dir:BRAIN_DIR,mtimeNs:-1n,ids:[],shortFn:null}
+  }
+}
+
 export function shortener(ids) {
+  if(ids===_dirCache.ids&&_dirCache.shortFn)return _dirCache.shortFn
   const ordered=[...new Set(ids)].sort()
   const prefixes=new Map()
   for(const [i,id] of ordered.entries()){
@@ -19,24 +41,34 @@ export function shortener(ids) {
     while(n<id.length&&(ordered[i-1]?.startsWith(id.slice(0,n))||ordered[i+1]?.startsWith(id.slice(0,n))))n++
     prefixes.set(id,id.slice(0,n))
   }
-  return ref=>{
+  const fn=ref=>{
     const at=ref.indexOf('#')
     return at<0?ref:(prefixes.get(ref.slice(0,at))??ref.slice(0,at))+ref.slice(at)
   }
+  if(ids===_dirCache.ids)_dirCache.shortFn=fn
+  return fn
 }
+
 export function directoryIds(){
-  try{return fs.readdirSync(core.BRAIN_DIR,{withFileTypes:true}).filter(x=>x.isDirectory()&&UUID.test(x.name)).map(x=>x.name)}
-  catch{return []}
+  return [...refreshDirCache().ids]
 }
+
+export function cachedDirectoryShortener(){
+  const c=refreshDirCache()
+  return shortener(c.ids)
+}
+
 export function filesFor(id){
   if(!UUID.test(id))failure('BAD_SESSION','需要会话 UUID')
-  const dir=path.join(core.BRAIN_DIR,id,'.system_generated','logs')
+  const dir=path.join(BRAIN_DIR,id,'.system_generated','logs')
   const paths=['transcript_full.jsonl','transcript.jsonl'].map(name=>path.join(dir,name))
   const stamps=[]
   for(const p of paths) {
     try {
       const st=fs.statSync(p,{bigint:true})
-      if(!st.isFile()||path.relative(fs.realpathSync(core.BRAIN_DIR),fs.realpathSync(p))!==path.relative(core.BRAIN_DIR,p))
+      const relReal=path.relative(fs.realpathSync(BRAIN_DIR),fs.realpathSync(p))
+      const relExpected=path.relative(BRAIN_DIR,p)
+      if(!st.isFile()||!sameRelPath(relReal,relExpected))
         failure('OUT_OF_SCOPE','日志位置与源会话不符')
       stamps.push([st.ino,st.size,st.mtimeNs,st.ctimeNs].join(':'))
     } catch(e) {if(e.code!=='ENOENT')throw e; stamps.push('')}
@@ -100,8 +132,8 @@ export function trajectory(source,files=filesFor(source.id)){
 }
 export function loadWindow(source,files){
   const data=trajectory(source,files)
-  const win=Number(source.window?.split('W').at(-1))||1
-  const parsed=data.runs.flatMap(steps=>core.parseWindowRows(source.id,win,{steps,includeTaskResults:true}))
+  const win=Number(source.window?.split('W').at(-1))||Number(loadSessionMeta(source.id).window)||1
+  const parsed=data.runs.flatMap(steps=>parseWindowRows(source.id,win,{steps,includeTaskResults:true}))
   return {...data,parsed}
 }
 export function summary(data){

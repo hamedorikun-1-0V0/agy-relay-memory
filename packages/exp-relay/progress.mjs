@@ -4,9 +4,21 @@ import fs from 'node:fs'
 import {join} from 'node:path'
 import {createHash} from 'node:crypto'
 import {DatabaseSync} from 'node:sqlite'
-import * as core from './core.mjs'
+import {
+  STATE_ROOT,
+  sessionDirOf,
+  writeJsonAtomic,
+  readJsonSafe,
+  loadSessionMeta,
+  hasActiveInflightLock,
+} from './lib/paths.mjs'
+import {
+  parseWindowRows,
+  loadCanonicalSteps,
+} from './lib/transcript.mjs'
+import {readStateEntries} from './lib/state-reader.mjs'
 
-const checkFile=id=>join(core.sessionDirOf(id),'progress-check.json')
+const checkFile=id=>join(sessionDirOf(id),'progress-check.json')
 const hash=s=>createHash('sha256').update(s).digest('hex')
 const sortKeys=(k,v)=>v&&typeof v==='object'&&!Array.isArray(v)?
   Object.fromEntries(Object.keys(v).sort().map(n=>[n,v[n]])):v
@@ -15,10 +27,10 @@ const signature=input=>{
   const {conversation_id,...fields}=input
   return hash(JSON.stringify(fields,sortKeys))
 }
-const status=(id,value)=>core.writeJsonAtomic(checkFile(id),{version:1,id,ts:Date.now(),...value})
+const status=(id,value)=>writeJsonAtomic(checkFile(id),{version:1,id,ts:Date.now(),...value})
 export function receipt(id){
   if(!fs.existsSync(checkFile(id)))return null
-  const r=core.readJsonSafe(checkFile(id))
+  const r=readJsonSafe(checkFile(id))
   if(r?.version!==1||r.id!==id||!['writing','failed','saved'].includes(r.phase)||r.phase==='saved'&&!r.stateRef)
     return {phase:'invalid'}
   return r
@@ -31,27 +43,27 @@ export function failureReason(id){
 // Use an OS-released SQLite write lock only for synchronous per-window changes.
 // No network, model or worker wait is performed while the lock is held.
 export function exclusive(id,run){
-  const dir=core.sessionDirOf(id)
+  const dir=sessionDirOf(id)
   fs.mkdirSync(dir,{recursive:true})
-  const db=new DatabaseSync(join(dir,'progress-sync.sqlite'))
+  const db=new DatabaseSync(join(dir,'progress-sync.sqlite'),{timeout:3000})
   try{
     db.exec('PRAGMA busy_timeout=3000; BEGIN IMMEDIATE')
     return run()
   }finally{db.close()}
 }
 export function alreadyMoving(id){
-  const meta=core.loadSessionMeta(id)
+  const meta=loadSessionMeta(id)
   if(meta.isSubagent)return '子代理不能换窗。'
   if(meta.relayedToId)return '源窗口已经完成换窗。目标 '+meta.relayedToId
   if(meta.pendingRelayId)return '此前的交接投递尚待核实，未重复发送。目标 '+meta.pendingRelayId
-  if(fs.existsSync(join(core.STATE_ROOT,'relay-armed-'+id+'.json'))||
-     fs.existsSync(join(core.STATE_ROOT,'relay-inflight-'+id+'.lock')))return '换窗请求已在处理，未重复提交。'
+  if(fs.existsSync(join(STATE_ROOT,'relay-armed-'+id+'.json'))||
+     hasActiveInflightLock(id))return '换窗请求已在处理，未重复提交。'
   return ''
 }
 // Relay messages, history lookups and farewells don't change the work being
 // saved. User changes, tool responses and job completions do, even at a reused step.
 function frontier(id){
-  const rows=core.parseWindowRows(id,core.loadSessionMeta(id).window,{includeTaskResults:true})
+  const rows=parseWindowRows(id,loadSessionMeta(id).window,{includeTaskResults:true})
   const sum=createHash('sha256')
   let last=-1
   for(const r of rows){
@@ -62,7 +74,7 @@ function frontier(id){
   return {last,digest:sum.digest('hex')}
 }
 function latest(id){
-  const rows=core.readStateEntries(id,false)
+  const rows=readStateEntries(id,false)
   const e=rows.findLast(x=>x.kind!=='auto')
   if(rows.issues?.some(p=>!e||p.line>Number(e.stateRef.split('@')[0].split('.').at(-1))))
     throw Error('最新状态行无法解析，请核对原件并重新登记。')
@@ -85,7 +97,7 @@ export function requireSaved(id,ref,{legacy=false}={}){
 export function saveTracked(id,input,write,{reuse=false}={}){
   return exclusive(id,()=>{
     const moving=alreadyMoving(id)
-    if(moving&&!core.loadSessionMeta(id).isSubagent)throw Error(moving)
+    if(moving&&!loadSessionMeta(id).isSubagent)throw Error(moving)
     const old=receipt(id),key=signature(input)
     const ownerMatches=input?.conversation_id==null||String(input.conversation_id).trim().toLowerCase()===id
     if(reuse&&ownerMatches&&key&&old?.phase==='saved'&&old.key===key){
@@ -125,8 +137,8 @@ export function unresolvedSave(id,rows,entries){
   return fail?'最近登记 #'+fail.step+' 失败，旧状态不能替代它。请先修正并保存进度。':''
 }
 export function verifyDelivery(id,trigger,ref){
-  const entries=core.readStateEntries(id,false)
-  const rows=core.parseWindowRows(id,core.loadSessionMeta(id).window,{includeTaskResults:true})
+  const entries=readStateEntries(id,false)
+  const rows=parseWindowRows(id,loadSessionMeta(id).window,{includeTaskResults:true})
   const bad=unresolvedSave(id,rows,entries)
   if(bad)throw Error(bad)
   if(trigger==='model')requireSaved(id,ref,{legacy:true})
@@ -141,7 +153,7 @@ export function verifyDelivery(id,trigger,ref){
 }
 
 export function mixedBatch(id,{anyRequest=false}={}){
-  const steps=core.loadCanonicalSteps(id)
+  const steps=loadCanonicalSteps(id)
   const last=steps.findLast(r=>r.type==='PLANNER_RESPONSE'||r.type==='USER_INPUT')
   if(!last||last.type!=='PLANNER_RESPONSE'||!Array.isArray(last.tool_calls)||(!anyRequest&&last.tool_calls.length<2))return false
   const isSwitch=last.tool_calls.some(t=>{

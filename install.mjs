@@ -309,9 +309,17 @@ function resolvePackageSourceDir() {
 }
 
 function copyTreeClean(srcDir, dstDir) {
+  const isProtected = (name) => name === '.state' || name.startsWith('.backup') || name === 'node_modules';
   fs.mkdirSync(dstDir, { recursive: true });
-  for (const ent of fs.readdirSync(srcDir, { withFileTypes: true })) {
-    if (ent.name === '.state' || ent.name.startsWith('.backup') || ent.name === 'node_modules') continue;
+  const srcEntries = fs.readdirSync(srcDir, { withFileTypes: true }).filter((e) => !isProtected(e.name));
+  const keepNames = new Set(srcEntries.map((e) => e.name));
+
+  for (const existing of fs.readdirSync(dstDir, { withFileTypes: true })) {
+    if (isProtected(existing.name) || keepNames.has(existing.name)) continue;
+    fs.rmSync(path.join(dstDir, existing.name), { recursive: true, force: true });
+  }
+
+  for (const ent of srcEntries) {
     const s = path.join(srcDir, ent.name);
     const d = path.join(dstDir, ent.name);
     if (ent.isDirectory()) copyTreeClean(s, d);
@@ -612,6 +620,14 @@ async function runInstall(flags) {
   if (hardThresholdTokens !== null && (!Number.isInteger(hardThresholdTokens) || hardThresholdTokens < 60000)) {
     throw new Error('--hard-threshold must be an integer >= 60000');
   }
+  const existingRelayCfg = readJsonSafe(path.join(p.installDir, 'exp-relay', '.state', 'config.json'), null);
+  const effThreshold = thresholdTokens ?? existingRelayCfg?.thresholdTokens ?? 400000;
+  const effHardThreshold = hardThresholdTokens ?? existingRelayCfg?.hardThresholdTokens ?? 435000;
+  if (effThreshold > effHardThreshold) {
+    throw new Error(
+      `--threshold (${effThreshold}) cannot exceed --hard-threshold (${effHardThreshold}). Pass both or adjust the values.`
+    );
+  }
 
   let agentArg = flags.agent !== undefined ? String(flags.agent).trim() : '';
 
@@ -731,8 +747,8 @@ async function runInstall(flags) {
     promptTargetPath,
     workflowSelfGuard: Boolean(flags['workflow-self-guard']),
     thresholds: {
-      thresholdTokens: thresholdTokens ?? 400000,
-      hardThresholdTokens: hardThresholdTokens ?? 435000,
+      thresholdTokens: effThreshold,
+      hardThresholdTokens: effHardThreshold,
     },
   };
 
@@ -756,17 +772,42 @@ async function runInstall(flags) {
     return;
   }
 
-  // Backup every existing config/prompt file we will touch
+  // Backup every existing config/prompt file we will touch (including prior manifest targets on mode/agent switch)
   const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
   const backupRoot = path.join(p.configDir, '.backups', `agy-relay-memory-${stamp}`);
   const backedUp = new Set();
+  const switchingAwayFromPrevAgent =
+    Boolean(existingManifest?.agent) &&
+    (targetAgent.action === 'none' || existingManifest.agent.dirName !== targetAgent.dirName);
+  const switchingAwayFromPrevPrompt =
+    Boolean(existingManifest?.promptTargetPath) && existingManifest.promptTargetPath !== promptTargetPath;
+
   backupFile(p.mcpConfigPath, backupRoot, p.geminiDir, backedUp);
+  if (switchingAwayFromPrevAgent && !existingManifest.agent.createdAgentDir) {
+    backupFile(existingManifest.agent.agentMdPath, backupRoot, p.geminiDir, backedUp);
+    backupFile(existingManifest.agent.hooksPath, backupRoot, p.geminiDir, backedUp);
+  }
+  if (switchingAwayFromPrevPrompt) {
+    backupFile(existingManifest.promptTargetPath, backupRoot, p.geminiDir, backedUp);
+  }
   if (targetAgent.action === 'patch') {
     backupFile(targetAgent.agentMdPath, backupRoot, p.geminiDir, backedUp);
     backupFile(targetAgent.hooksPath, backupRoot, p.geminiDir, backedUp);
   }
   if (promptTargetPath && promptTargetPath !== targetAgent.agentMdPath) {
     backupFile(promptTargetPath, backupRoot, p.geminiDir, backedUp);
+  }
+
+  // Detach previously owned agent hooks & fenced prompt when switching modes (e.g. full -> history-only) or switching agents
+  if (switchingAwayFromPrevAgent) {
+    detachManifestAgent(existingManifest.agent, false, []);
+  }
+  if (switchingAwayFromPrevPrompt && fs.existsSync(existingManifest.promptTargetPath)) {
+    const prevPromptRaw = fs.readFileSync(existingManifest.promptTargetPath, 'utf8');
+    const strippedPrev = stripFencedPrompt(prevPromptRaw);
+    if (strippedPrev.changed) {
+      writeTextAtomic(existingManifest.promptTargetPath, strippedPrev.text);
+    }
   }
 
   // 1. Copy runtime packages + self-contained installer & synthetic test suite
@@ -802,9 +843,21 @@ async function runInstall(flags) {
     writeJsonAtomic(relayConfigPath, nextCfg);
   }
 
-  // 3. Incrementally merge mcp_config.json (pre-validated strictly)
+  // 3. Incrementally merge mcp_config.json (removing previously owned MCP servers dropped on mode downgrade)
   const mcpObj = preloadedMcpObj;
   if (!mcpObj.mcpServers || typeof mcpObj.mcpServers !== 'object') mcpObj.mcpServers = {};
+  if (existingManifest?.mcpServers) {
+    for (const [prevKey, prevExpected] of Object.entries(existingManifest.mcpServers)) {
+      if (Object.hasOwn(mcpServersToAdd, prevKey)) continue;
+      const cur = mcpObj.mcpServers[prevKey];
+      if (!cur) continue;
+      const curScript = toPosix(String(cur.args?.at(-1) || '')).toLowerCase();
+      const expScript = toPosix(String(prevExpected?.args?.at(-1) || '')).toLowerCase();
+      if (curScript === expScript) {
+        delete mcpObj.mcpServers[prevKey];
+      }
+    }
+  }
   for (const [k, v] of Object.entries(mcpServersToAdd)) {
     mcpObj.mcpServers[k] = v;
   }
@@ -1015,6 +1068,38 @@ async function runVerify(flags) {
   }
 }
 
+function detachManifestAgent(agentManifest, dryRun, actions) {
+  if (!agentManifest) return;
+  if (agentManifest.createdAgentDir) {
+    const agentDir = path.dirname(agentManifest.agentMdPath);
+    if (fs.existsSync(agentDir)) {
+      actions.push(`Remove generated default agent directory ${agentDir}`);
+      if (!dryRun) fs.rmSync(agentDir, { recursive: true, force: true });
+    }
+    return;
+  }
+  const hooksObj = readJsonSafe(agentManifest.hooksPath, null);
+  if (hooksObj && Object.hasOwn(hooksObj, agentManifest.hookKey)) {
+    actions.push(`Remove hook "${agentManifest.hookKey}" from ${agentManifest.hooksPath}`);
+    if (!dryRun) {
+      delete hooksObj[agentManifest.hookKey];
+      if (Object.keys(hooksObj).length === 0 && !agentManifest.hooksExistedBefore) {
+        fs.rmSync(agentManifest.hooksPath, { force: true });
+      } else {
+        writeJsonAtomic(agentManifest.hooksPath, hooksObj);
+      }
+    }
+  }
+  if (agentManifest.addedHooksField && !agentManifest.hooksExistedBefore && fs.existsSync(agentManifest.agentMdPath)) {
+    const mdRaw = fs.readFileSync(agentManifest.agentMdPath, 'utf8');
+    const cleaned = removeFrontmatterHook(mdRaw, agentManifest.hooksPath);
+    if (cleaned.changed) {
+      actions.push(`Remove injected hooks frontmatter entry from ${agentManifest.agentMdPath}`);
+      if (!dryRun) writeTextAtomic(agentManifest.agentMdPath, cleaned.text);
+    }
+  }
+}
+
 async function runUninstall(flags) {
   const p = resolvePaths(flags);
   const manifest = readJsonSafe(p.manifestPath, null);
@@ -1048,36 +1133,7 @@ async function runUninstall(flags) {
   }
 
   // 2. Remove hooks & agent files
-  if (manifest.agent) {
-    if (manifest.agent.createdAgentDir) {
-      const agentDir = path.dirname(manifest.agent.agentMdPath);
-      if (fs.existsSync(agentDir)) {
-        actions.push(`Remove generated default agent directory ${agentDir}`);
-        if (!dryRun) fs.rmSync(agentDir, { recursive: true, force: true });
-      }
-    } else {
-      const hooksObj = readJsonSafe(manifest.agent.hooksPath, null);
-      if (hooksObj && Object.hasOwn(hooksObj, manifest.agent.hookKey)) {
-        actions.push(`Remove hook "${manifest.agent.hookKey}" from ${manifest.agent.hooksPath}`);
-        if (!dryRun) {
-          delete hooksObj[manifest.agent.hookKey];
-          if (Object.keys(hooksObj).length === 0 && !manifest.agent.hooksExistedBefore) {
-            fs.rmSync(manifest.agent.hooksPath, { force: true });
-          } else {
-            writeJsonAtomic(manifest.agent.hooksPath, hooksObj);
-          }
-        }
-      }
-      if (manifest.agent.addedHooksField && !manifest.agent.hooksExistedBefore && fs.existsSync(manifest.agent.agentMdPath)) {
-        const mdRaw = fs.readFileSync(manifest.agent.agentMdPath, 'utf8');
-        const cleaned = removeFrontmatterHook(mdRaw, manifest.agent.hooksPath);
-        if (cleaned.changed) {
-          actions.push(`Remove injected hooks frontmatter entry from ${manifest.agent.agentMdPath}`);
-          if (!dryRun) writeTextAtomic(manifest.agent.agentMdPath, cleaned.text);
-        }
-      }
-    }
-  }
+  detachManifestAgent(manifest.agent, dryRun, actions);
 
   // 3. Strip fenced prompt block from agent.md / GEMINI.md (if not already deleted with createdAgentDir)
   if (manifest.promptTargetPath && fs.existsSync(manifest.promptTargetPath)) {
@@ -1157,7 +1213,23 @@ async function main() {
   printHelp();
 }
 
-main().catch((err) => {
-  console.error(`[ERROR] ${err?.message || err}`);
-  process.exitCode = 1;
-});
+export {
+  parseArgs,
+  formatHookCmd,
+  upsertFencedPrompt,
+  stripFencedPrompt,
+  ensureFrontmatterHooks,
+  removeFrontmatterHook,
+  runDoctor,
+  runInstall,
+  runVerify,
+  runUninstall,
+  main,
+};
+
+if (import.meta.main) {
+  main().catch((err) => {
+    console.error(`[ERROR] ${err?.message || err}`);
+    process.exitCode = 1;
+  });
+}

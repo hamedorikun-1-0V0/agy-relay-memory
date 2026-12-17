@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import {core,digest,decode,UUID,shortener,directoryIds,filesFor,loadWindow,failure,summary} from './source.mjs'
+import {core,digest,decode,UUID,shortener,directoryIds,cachedDirectoryShortener,filesFor,loadWindow,failure,summary} from './source.mjs'
 import {attachment,readAttachment} from './attachment.mjs'
 export function idOf(sid,step,field,rev) {
   const identity=sid+'#'+step+'/'+field
@@ -117,12 +117,16 @@ const MAX_CACHE_BYTES=24*1024*1024
 let size=0
 export class Corpus {
   constructor({base,chainOnly=false,ids}={}) {
-    this.ids=new Set(ids??directoryIds())
-    this.short=shortener(this.ids)
+    const defaultIds=ids==null?directoryIds():null
+    this.ids=new Set(ids??defaultIds)
+    this.short=ids==null?cachedDirectoryShortener():shortener(this.ids)
     this.anchors=new Map()
     this.base=base?.toLowerCase()
     this.chainOnly=chainOnly
     if(chainOnly&&!UUID.test(this.base??''))failure('BASE_REQUIRED','需要明确的当前会话 UUID')
+  }
+  windowLabel(id) {
+    return (this.base&&this.chain(this.base).find(n=>n.s.id===id)?.name)||''
   }
   source(key) {
     const raw=String(key??'').trim().toLowerCase()
@@ -156,24 +160,23 @@ export class Corpus {
   window(key) {
     const {id}=this.source(key)
     const files=filesFor(id)
-    const match=this.base&&this.chain(this.base).find(n=>n.s.id===id)
-    const name=match?.name||''
-    // Within one request keep the most recently parsed window even when it
-    // exceeds the cross-request cache limit. Recheck metadata before reuse.
-    if(this.last?.source.id===id&&this.last.stamp===files.stamp&&this.last.source.window===name)
+    // Branch-neutral LRU cache keyed strictly by (id, files.stamp).
+    // Relative window aliases (Wn / FkWn) depend on this.base and are overlaid at resolve time,
+    // preventing cache thrashing between chain-scoped history calls and global sourceBook/read calls.
+    if(this.last?.source.id===id&&this.last.stamp===files.stamp)
       return this.last
     const cached=hot.get(id)
     if(cached){
       hot.delete(id)
       size-=cached.size
-      if(cached.stamp===files.stamp&&cached.source.window===name){
+      if(cached.stamp===files.stamp){
         hot.set(id,cached)
         size+=cached.size
         this.last=cached
         return cached
       }
     }
-    const data=indexWindow(loadWindow({id,window:name},files))
+    const data=indexWindow(loadWindow({id,window:''},files))
     if(data.size<=MAX_CACHE_BYTES) {
       while(hot.size&&(size+data.size>MAX_CACHE_BYTES||hot.size>=128)){
         const first=hot.keys().next().value
@@ -213,6 +216,8 @@ export class Corpus {
   }
   resolve(ref,{base,field,ordinal}={}){
     const bound=this.bind(ref,base), w=this.window(bound.s.id)
+    const winName=this.windowLabel(bound.s.id)
+    const attachWin=res=>winName&&res.item.window!==winName?{...res,item:{...res.item,window:winName}}:res
     const {step}=bound
     const current=w.rows.get(step)
     if(bound.field==='artifact'||(!bound.field&&field==='artifact')) {
@@ -223,11 +228,11 @@ export class Corpus {
       const revision=digest(parent.ref+'@'+hash)
       const absolute=idOf(parent.sid,step,'artifact',revision)
       if(bound.rev&&!absolute.endsWith('@'+bound.rev))failure('REVISION_MISMATCH','输出或所属记录已变化')
-      return {binding:bound.rev?'pinned':'attachment',item:{
-        sid:parent.sid,chain:parent.chain,window:parent.window,line:parent.line,time:parent.time,
+      return attachWin({binding:bound.rev?'pinned':'attachment',item:{
+        sid:parent.sid,chain:parent.chain,window:winName,line:parent.line,time:parent.time,
         step,field:'artifact',type:parent.type,role:parent.role,tool:parent.tool,
         ref:absolute,rev:revision,hash,bytes,verification,ownerStep,value,
-        links:[{kind:'preview',ref:parent.ref,basis:verification}]}}
+        links:[{kind:'preview',ref:parent.ref,basis:verification}]}})
     }
     const valid=rev=>idOf(bound.s.id,step,bound.field,rev).endsWith('@'+bound.rev)
     if(bound.rev&&(!current||!valid(current.rev))){
@@ -241,7 +246,7 @@ export class Corpus {
       const [kind,idx,key]=bound.field.split('.')
       const found=parts.find(x=>x.field===(key?kind+'.'+idx:bound.field))
       if(!found)failure('MISSING_FIELD','此步没有该字段')
-      return {item:key?this.argument(found,key):found,binding:'pinned'}
+      return attachWin({item:key?this.argument(found,key):found,binding:'pinned'})
     }
     if(ordinal!=null&&(field!=='input'||!Number.isInteger(ordinal)||ordinal<1))
       failure('INVALID_ORDINAL','调用序号从 1 开始且只用于 input')
@@ -252,19 +257,19 @@ export class Corpus {
         if(own.length>1&&ordinal==null)failure('SPECIFY_CALL','同一步有多条调用，请指定序号')
         const item=own.find(x=>x.ordinal===(ordinal??1))
         if(!item)failure('MISSING_CALL','调用序号不存在')
-        return {item,binding:'source-call'}
+        return attachWin({item,binding:'source-call'})
       }
       if(ordinal!=null)failure('MISSING_CALL','调用序号只能用于发起步')
       const link=direct[0]?.links.find(x=>x.kind==='input')
       if(!link)failure('MISSING_INPUT','此位置没有可以定位的入参')
-      return {item:w.fields.get(link.ref),binding:'via-result',origin:direct[0].ref,link}
+      return attachWin({item:w.fields.get(link.ref),binding:'via-result',origin:direct[0].ref,link})
     }
     if(field&&!['body','text','output','terminal','record','calls'].includes(field))failure('BAD_FIELD','未知字段')
     const exact=field&&field!=='body'?direct.find(x=>x.field===field):direct[0]
-    if(!exact && !field && parts.length===1)return {item:parts[0],binding:'only-call'}
+    if(!exact && !field && parts.length===1)return attachWin({item:parts[0],binding:'only-call'})
     if(!exact && field==='body' && !direct.length)failure('NO_BODY','该步仅有调用，请读取明确的 input 序号')
     if(!exact)failure(!field?'SPECIFY_CALL':'MISSING_FIELD','请指定正确的字段或调用序号')
-    return {item:exact,binding:'current'}
+    return attachWin({item:exact,binding:'current'})
   }
   read(ref,{base,field,ordinal,offset=0,length=4500}={}) {
     const {item:sourceItem,binding,link,origin}=this.resolve(ref,{base,field,ordinal})

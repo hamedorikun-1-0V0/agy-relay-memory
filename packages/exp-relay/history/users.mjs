@@ -1,6 +1,7 @@
 // Adjacent human turns in a single, explicitly selected branch. No semantic
 // inference. Never follow relayedToId: a source can have multiple descendants.
 import {core,failure,summary} from './source.mjs'
+import {readChanges} from './changes.mjs'
 
 const brief=(text,n=164)=>{
   const s=String(text??'').replace(/\s+/gu,' ').trim()
@@ -23,7 +24,7 @@ export function changeText(c,changes,item) {
 }
 export function changeScope(c,obj,args){
   const scope=anchor(c,obj,args)
-  return {...scope,changes:core.readRevokes(scope.base)}
+  return {...scope,changes:readChanges(scope.base)}
 }
 // Keep ordinary reads inexpensive. Links to the preceding answer let a short
 // reply be checked without copying a whole proposal into each preview.

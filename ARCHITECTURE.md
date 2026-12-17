@@ -17,17 +17,20 @@ Antigravity Desktop (主会话 / 侧栏 / 本地 Language Server)
    │               └─ PostInvocation: 消费 relay-armed 标记并终止旧窗本轮，避免旧窗与新窗同时跑
    │
    ├── MCP Server 1: exp_relay（仅 full 模式）
-   │     └─ relay-mcp.mjs ──► progress.mjs (SQLite 排他锁 + 轨迹前沿哈希)
-   │                       ──► submit.mjs  ──► spawn detached relay-worker.mjs
-   │                                              ├─ 读取原窗模型/工作区/Agent/标签
-   │                                              ├─ 生成双文件 handoff-to-wN.md + handoff-to-wN.notes.md
-   │                                              ├─ StartCascade ──► 落盘 pendingRelayId ──► SendUserCascadeMessage
-   │                                              └─ (可选) 通过 CDP DevToolsActivePort SPA 跳转前台标签
+   │     └─ relay-mcp.mjs (共享 lib/mcp-stdio.mjs 顺序队列 JSON-RPC 2.0 传输层)
+   │          ├─ progress.mjs (SQLite 排他锁 + 轨迹前沿哈希 + 崩溃死锁探活自愈)
+   │          ├─ lib/{state-reader,state-store,handoff,rpc,telemetry}.mjs (core.mjs 稳定门面)
+   │          └─ submit.mjs ──► spawn detached relay-worker.mjs
+   │                               ├─ 读取原窗模型/工作区/Agent/标签
+   │                               ├─ 生成双文件 handoff-to-wN.md + handoff-to-wN.notes.md
+   │                               ├─ StartCascade ──► 落盘 pendingRelayId ──► SendUserCascadeMessage
+   │                               └─ (可选) 通过 CDP DevToolsActivePort SPA 跳转前台标签
    │
-   └── MCP Server 2: chat_history（full 与 history-only 模式均有）
-         └─ server.mjs ──► index-linked.mjs (只读 Antigravity 日志，写本地单库 history-linked-v7.db)
-                       ──► search-linked.mjs (多路 FTS5 + RRF + 血缘折叠 + 实体反查)
-                       ──► 复用 ../exp-relay/history/*.mjs (统一版本化 ref 读取协议)
+   └── MCP Server 2: chat_history（full 与 history-only 模式均有，纯只读模块闭包）
+         └─ server.mjs (共享 lib/mcp-stdio.mjs)
+              ├─ index-linked.mjs + lib/entities.mjs (只读日志单遍解析，跨平台路径/URL/CLI 命令提取)
+              ├─ search-linked.mjs + lib/query-plan.mjs (多语种 FTS5 + CJK 2-gram + RRF + 血缘折叠)
+              └─ 仅复用 ../exp-relay/lib/{paths,protobuf,transcript,lineage}.mjs 与 ../exp-relay/history/*.mjs
 ```
 
 所有运行状态均隔离在 `~/.gemini/config/agy-relay-memory/` 内部的 `.state/` 目录中，对 `~/.gemini/antigravity/` 下的原生日志与数据库保持只读（换窗时仅调用官方回环 RPC `StartCascade` / `SendUserCascadeMessage` / `UpdateConversationAnnotations`）。
@@ -44,7 +47,7 @@ Antigravity Desktop (主会话 / 侧栏 / 本地 Language Server)
 
 ## 3. 为什么采用“双文件权威隔离”与僵尸任务自动折叠？
 
-* **位置**：`packages/exp-relay/core.mjs`（`prepareRelayDocuments`）、`packages/exp-relay/history/notes.mjs`
+* **位置**：`packages/exp-relay/lib/handoff.mjs`（经 `core.mjs` 导出 `prepareRelayDocuments`）、`packages/exp-relay/history/notes.mjs`
 * **双文件拆分**：
   - `handoff-to-wN.md`（**客观原始记录**）：只放不可篡改的客观事实——最近多轮用户与助手原话滑窗、更早用户原话时间线、文件读写工作集、图片路径索引、上一窗最近工具动作、以及被拦截写入的原始入参草稿目录。
   - `handoff-to-wN.notes.md`（**前任主观笔记**）：放前任模型通过 `state_append` / `new_context(state)` 提交的进度说明、候选提案、下一步建议与磁盘实时行号锚点片段。
@@ -56,7 +59,7 @@ Antigravity Desktop (主会话 / 侧栏 / 本地 Language Server)
 
 ## 4. 为什么设置两道阈值、`projectWindowUsage` 预估、防截胡与 `quotaGuardMode`？
 
-* **位置**：`packages/exp-relay/relay-hook-impl.mjs`、`packages/exp-relay/core.mjs`
+* **位置**：`packages/exp-relay/relay-hook-impl.mjs`、`packages/exp-relay/lib/{telemetry,transcript,rpc}.mjs`（经 `core.mjs` 统一导出）
 * **两道阈值（默认 `400k` / `435k`）**：
   - `thresholdTokens: 400000`（常规线）：在 `400k–435k` 区间，只有本轮用户发言后执行了 `>= minToolStepsAfterHuman`（默认 12 步）非接力工具时才触发换窗。**原因**：如果你在 405k 时只是顺口问一个两句话能答完的短问题，直接原窗答完体验更好，不必为了短问答强行切窗。
   - `hardThresholdTokens: 435000`（防压缩线）：一旦到达 `435k`，哪怕是纯聊天（工具步数 `< 12`）也会立即触发换窗。**原因**：赶在 ~448k–512k 原生强制 Compaction 之前稳稳切走，确保纯讨论长对话也不会撞上压缩失忆。
@@ -91,7 +94,7 @@ Antigravity Desktop (主会话 / 侧栏 / 本地 Language Server)
 
 ## 7. 为什么 `done` 证据严格区分后台任务“启动步”与“终态步”？
 
-* **位置**：`packages/exp-relay/core.mjs`、`packages/exp-relay/history/evidence.mjs`、`packages/exp-relay/relay-hook-impl.mjs`
+* **位置**：`packages/exp-relay/lib/{transcript,state-store}.mjs`、`packages/exp-relay/history/evidence.mjs`、`packages/exp-relay/relay-hook-impl.mjs`
 * **真实故障**：模型执行耗时命令（如跑测试或构建）时，工具步本身只返回 `Tool is running as a background task with task id: ...`，命令其实刚启动、还没出退出码；真正的结果是在稍后的 `SYSTEM_MESSAGE`（`Task id "..." finished with result: Command exited with code 0`）里到达。如果允许拿启动步当完成证据，模型很容易在测试其实失败（exit 1）的情况下把任务标成 `done`。
 * **做法**：`evidence.mjs` 会追踪 `launch` 与 `task_result` 终态关联，强制拒绝把纯启动步或非零退出码步骤用作 `done` 证据；同时换窗提醒里的 `refHints` 会主动过滤掉纯后台启动步、直接把终态 `task_result` 步号列出来供模型引用。
 
@@ -99,7 +102,7 @@ Antigravity Desktop (主会话 / 侧栏 / 本地 Language Server)
 
 ## 8. 为什么跨会话召回放弃向量检索，采用单 SQLite 多路确定性检索？
 
-* **位置**：`packages/chat-history-mcp/index-linked.mjs`、`packages/chat-history-mcp/search-linked.mjs`
+* **位置**：`packages/chat-history-mcp/index-linked.mjs`、`packages/chat-history-mcp/search-linked.mjs`、`packages/chat-history-mcp/lib/{entities,query-plan}.mjs`
 * **为什么不用 Embedding / 向量库**：开发和研究对话里充满精确标识符（文件名、函数名、报错码、UUID、CLI 参数、中英混排术语）。向量检索既依赖外部模型/本地重运行时，又经常在精确标识符上召回“语义相近但完全不是那个文件”的噪声，且无法提供可验证的覆盖范围说明。
 * **做法（单库 `history-linked-v7.db`）**：
   - **混合分词**：`unicode61` 负责精确英文词边界（避免搜 `ipa` 误命中 `Participant`），CJK 2-gram 负责中文检索，长标识符自动回退 `trigram` 子串匹配。
@@ -134,7 +137,7 @@ Antigravity Desktop (主会话 / 侧栏 / 本地 Language Server)
   - **原厂继承壳 `agy-relay-default`**：Antigravity 的自定义生命周期钩子绑定在自定义 Agent 上。绝大多数用户没有自定义 Agent，因此安装器在 `full` 模式且未发现自定义 Agent 时，自动生成一个 `excludeDefaultComponents: false`、`inheritCustomizations: true`、`inheritMcp: true` 的最小继承壳，原样保留全部官方工具，只外挂钩子和围栏提示词。
   - **Windows `cmd /c` 带空格路径转义**：Antigravity 在 Windows 上通过 `cmd.exe /c <command>` 执行钩子；官方 Node 默认装在带空格的 `C:\Program Files\nodejs\node.exe`，若用户目录也带空格，两端双引号会被 `cmd /c` 剥除导致失败。`formatHookCmd` 在 Windows 遇含空格/特殊字符路径时自动改用反斜杠并前缀 `call `（`call "C:\...\node.exe" --no-warnings "C:\...\relay-hook.mjs"`），在 `cmd /c` 与 `cmd /s /c` 下均稳定通过。
   - **升级继承原配置**：`upgrade` 自动从 `install-manifest.json` 继承上次安装的 `mode`、`lang` 与 `skip-prompt` 选择，不会把 `history-only` 或英文用户静默改回默认配置。
-  - **为什么 `history-only` 安装目录里仍有 `exp-relay/` 文件夹**：因为 `chat-history-mcp` 直接引用 `../exp-relay/history/*.mjs` 和 `../exp-relay/core.mjs` 共享版本化坐标读取库。在 `history-only` 模式下不会注册 `exp_relay` MCP，也不写任何 Hooks 或建窗代码。
+  - **为什么 `history-only` 安装目录里仍有 `exp-relay/` 文件夹**：因为 `chat-history-mcp` 共享其只读基础层（`../exp-relay/lib/{paths,protobuf,transcript,lineage,mcp-stdio}.mjs` 与 `../exp-relay/history/*.mjs`）以提供统一版本化坐标读取协议。通过单向无环模块边界隔离，`history-only` 运行时不会加载任何 RPC、状态写入或建窗交接代码，也不会注册 `exp_relay` MCP 或 Hooks。
   - **零污染合成自检**：`verify` 既拉起真实 stdio 进程做 MCP `initialize` / `tools/list` 握手，又通过环境变量覆盖（`AGY_HOME` / `AGY_RELAY_STATE_DIR` / `AGY_HISTORY_STATE_DIR`）在 `os.tmpdir()` 临时沙盒里跑完全链路合成测试，不触碰用户真实 `~/.gemini` 数据。
 
 ---

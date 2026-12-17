@@ -23,10 +23,17 @@ function parseFlags(argv) {
   return out;
 }
 
+const defaultRelayRoot = fs.existsSync(path.join(__dirname, '..', 'packages', 'exp-relay', 'core.mjs'))
+  ? path.join(__dirname, '..', 'packages', 'exp-relay')
+  : path.join(__dirname, '..', 'exp-relay');
+const defaultHistoryRoot = fs.existsSync(path.join(__dirname, '..', 'packages', 'chat-history-mcp', 'server.mjs'))
+  ? path.join(__dirname, '..', 'packages', 'chat-history-mcp')
+  : path.join(__dirname, '..', 'chat-history-mcp');
+
 const flags = parseFlags(process.argv.slice(2));
 const mode = flags.mode || 'full';
-const relayDir = path.resolve(flags['relay-dir'] || path.join(__dirname, '..', 'packages', 'exp-relay'));
-const historyDir = path.resolve(flags['history-dir'] || path.join(__dirname, '..', 'packages', 'chat-history-mcp'));
+const relayDir = path.resolve(flags['relay-dir'] || defaultRelayRoot);
+const historyDir = path.resolve(flags['history-dir'] || defaultHistoryRoot);
 
 // Must set isolated sandbox env vars BEFORE dynamically importing core / history modules
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-relay-synth-'));
@@ -423,6 +430,9 @@ async function run() {
 
     console.log('[PASS] exp-relay: terminal evidence, stale folding, multi-tool drafts, triple-slash attachment, adaptive quotaGuard, one-time <relay_session>, cross-MCP ref+users, hook DenyGate');
   }
+
+  const { runRegressions } = await import(pathToFileURL(path.join(__dirname, 'test-regressions.mjs')).href);
+  await runRegressions({ relayDir, historyDir, mode, sandbox });
 
   console.log('ALL SYNTHETIC SANDBOX TESTS PASSED!');
 }

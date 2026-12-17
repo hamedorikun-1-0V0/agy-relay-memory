@@ -1,6 +1,8 @@
 // The state view is a derived reading aid. Never assign user authority to a
 // model note, replay proposals from an omitted field, or overwrite older text.
-import {core} from './source.mjs'
+import {clip} from '../lib/paths.mjs'
+import {readStateEntries,groupTasks,renderAnchorSnippets} from '../lib/state-reader.mjs'
+import {readChanges} from './changes.mjs'
 import {sourceBook,actor,names} from './evidence.mjs'
 import {failureReason} from '../progress.mjs'
 import {changeText} from './users.mjs'
@@ -9,7 +11,7 @@ const textFields=['text','confirmed_decisions','open_proposals','dead_ends','nex
 const closed=e=>e.status==='done'||e.status==='superseded'
 const labels={in_progress:'进行中',blocked:'受阻',done:'记为完成',superseded:'已取代'}
 function session(id,entries) {
-  const book=sourceBook(),changes=core.readRevokes(id)
+  const book=sourceBook(),changes=readChanges(id)
   const aliases=new Map(book.chain(id).map(n=>[n.s.id,n.name]))
   const snapshots=new Map()
   function checks(e){
@@ -43,7 +45,7 @@ function session(id,entries) {
   if(unsaved)notes.push('⚠ '+unsaved+' 下方仅供历史核对。')
   for(const x of entries.issues??[])notes.push('⚠ 状态文件 '+x.owner+' L'+x.line+' 无法解析，原行保留。')
   for(const x of changes.unresolved)notes.push('⚠ 撤销文件 '+x.owner+' L'+x.line+' 无法确认，未套用。'+x.reason)
-  const status=core.groupTasks(entries)
+  const status=groupTasks(entries)
   return {id,book,changes,checks,proof,changed,outdated,name,key,links,showSource,notes,status,aliases,unsaved}
 }
 function description(ctx,e,f) {
@@ -135,7 +137,7 @@ export function stateDetails(id,entries,args={}){
   return out.join('\n')
 }
 export function home(id,includeSnippets=true,{idle=false,handoff=false}={}){
-  const entries=core.readStateEntries(id,true)
+  const entries=readStateEntries(id,true)
   const ctx=session(id,entries)
   if(!entries.length&&!ctx.notes.length&&!ctx.changes.revokeList.length)return ''
   const local=entries.filter(e=>e.convId===id)
@@ -233,14 +235,14 @@ export function home(id,includeSnippets=true,{idle=false,handoff=false}={}){
         if(!ctx.aliases.has(e.convId))out.push(...ctx.links(e,'evidence'))
         continue
       }
-      out.push('- '+header(e,ctx)+(status==='superseded'?' · 取代者 '+e.superseded_by:'')+' · '+(e.text?.length>2400?summaryText(e,300):core.clip(e.text,240)))
+      out.push('- '+header(e,ctx)+(status==='superseded'?' · 取代者 '+e.superseded_by:'')+' · '+(e.text?.length>2400?summaryText(e,300):clip(e.text,240)))
       addWitness(out,ctx,e)
       // No resurrection of fields cleared at close. Earlier versions remain searchable.
       for(const f of ['confirmed_decisions','dead_ends'])if(e[f]){
-        out.push('  - '+description(ctx,e,f)+' · '+core.clip(e[f],260),...ctx.links(e,f))
+        out.push('  - '+description(ctx,e,f)+' · '+clip(e[f],260),...ctx.links(e,f))
       }
     }
   }
-  const snippets=includeSnippets?core.renderAnchorSnippets(ordered.filter(t=>data.get(t).ready&&!data.get(t).revoked)):''
+  const snippets=includeSnippets?renderAnchorSnippets(ordered.filter(t=>data.get(t).ready&&!data.get(t).revoked)):''
   return out.join('\n')+(snippets?'\n\n'+snippets:'')
 }
