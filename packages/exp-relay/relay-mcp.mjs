@@ -2,7 +2,6 @@
 // Pure Node.js v24+ stdio JSON-RPC 2.0 server
 import fs from 'node:fs';
 import path from 'node:path';
-import readline from 'node:readline';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
@@ -16,9 +15,10 @@ import {
   appendDecisionRevoke,
   readJsonSafe,
 } from './core.mjs';
-import {history} from './history/chain.mjs';
-import {message,savedInfo,submitRelay} from './submit.mjs';
-import {readSchema,searchSchema} from './history/reader.mjs';
+import { createMcpStdioServer, protocolError } from './lib/mcp-stdio.mjs';
+import { history } from './history/chain.mjs';
+import { message, savedInfo, submitRelay } from './submit.mjs';
+import { readSchema, searchSchema } from './history/reader.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WORKER_PATH = path.join(__dirname, 'relay-worker.mjs');
@@ -241,52 +241,19 @@ export async function handleToolCall(name, args = {}, {getQuota,spawnWorker=spaw
 
   if (name === 'new_context')return submitRelay(convId,args,{getQuota,spawnWorker});
 
-  throw new Error(`未知工具: ${name}`);
+  throw protocolError(-32602, `未知工具: ${name}`);
 }
 
-async function handleRequest(msg) {
-  const { method, params = {} } = msg;
-  if (method === 'initialize') {
-    return {
-      protocolVersion: params.protocolVersion || '2025-03-26',
-      capabilities: { tools: {} },
-      serverInfo: { name: 'exp-relay', version: '0.5.0' },
-    };
-  }
-  if (method === 'ping') return {};
-  if (method === 'tools/list') return { tools: TOOLS };
-  if (method === 'tools/call') {
-    try {
-      return await handleToolCall(params.name, params.arguments || {});
-    } catch (err) {
-      return {
-        isError: true,
-        content: [{ type: 'text', text: err?.message || String(err) }],
-      };
-    }
-  }
-  throw Object.assign(new Error(`Method not found: ${method}`), { code: -32601 });
-}
-
-if(import.meta.main){
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-rl.on('line', async (line) => {
-  const trimmed = line.trim();
-  if (!trimmed) return;
-  let msg;
-  try { msg = JSON.parse(trimmed); } catch { return; }
-  if (msg.id === undefined || msg.id === null) return;
-  try {
-    const result = await handleRequest(msg);
-    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }) + '\n');
-  } catch (err) {
-    process.stdout.write(
-      JSON.stringify({
-        jsonrpc: '2.0',
-        id: msg.id,
-        error: { code: err.code || -32603, message: err.message || 'Internal error' },
-      }) + '\n'
-    );
-  }
+const mcpServer = createMcpStdioServer({
+  name: 'exp-relay',
+  version: '0.5.0',
+  tools: TOOLS,
+  handleToolCall,
 });
+
+export const handleRequest = mcpServer.handleRequest;
+export const startStdioServer = mcpServer.startStdioServer;
+
+if (import.meta.main) {
+  startStdioServer();
 }

@@ -4,13 +4,16 @@
 // PreToolUse takes a zero-SQLite fast path on normal turns, loading core/progress modules lazily only when needed.
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import {
+  STATE_ROOT,
+  SESSIONS_DIR,
+  resolveCdpPortFile,
+  readJsonSafe as readJsonFast,
+} from './lib/paths.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const STATE_ROOT = process.env.AGY_RELAY_STATE_DIR ? path.resolve(process.env.AGY_RELAY_STATE_DIR) : path.join(__dirname, '.state');
-const SESSIONS_DIR = path.join(STATE_ROOT, 'sessions');
 const WORKER_PATH = path.join(__dirname, 'relay-worker.mjs');
 const DIAG_LOG = path.join(STATE_ROOT, 'relay-hook.diag.jsonl');
 const MCP_RECHECK_MS = 5 * 60 * 1000;
@@ -23,15 +26,6 @@ async function getCore() {
 }
 async function getProgress() {
   return (_progressMod ??= await import('./progress.mjs'));
-}
-
-function readJsonFast(filePath, fallback = null) {
-  try {
-    if (!fs.existsSync(filePath)) return fallback;
-    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
-  } catch {
-    return fallback;
-  }
 }
 
 function readMetaFast(convId) {
@@ -69,19 +63,6 @@ function buildRefHints(hintRows) {
     .slice(-6)
     .map((r) => `#${r.step}(${r.role === 'user' ? 'user' : r.tool}${r.brief ? ':' + r.brief.slice(0, 28) : ''})`)
     .join('、');
-}
-
-function resolveCdpPortFile() {
-  if (process.env.AGY_CDP_PORT_FILE) return path.resolve(process.env.AGY_CDP_PORT_FILE);
-  if (process.platform === 'win32') {
-    const appData = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
-    return path.join(appData, 'Antigravity', 'DevToolsActivePort');
-  }
-  if (process.platform === 'darwin') {
-    return path.join(os.homedir(), 'Library', 'Application Support', 'Antigravity', 'DevToolsActivePort');
-  }
-  const xdgConfig = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
-  return path.join(xdgConfig, 'Antigravity', 'DevToolsActivePort');
 }
 
 function formatK(tokens) {
