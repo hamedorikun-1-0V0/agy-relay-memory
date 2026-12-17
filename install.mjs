@@ -726,6 +726,31 @@ async function runInstall(flags) {
     ...(mode === 'full' ? { exp_relay: { command: nodePath, args: ['--no-warnings', relayMcpPath] } } : {}),
   };
 
+  const switchingAwayFromPrevAgent =
+    Boolean(existingManifest?.agent) &&
+    (targetAgent.action === 'none' || existingManifest.agent.dirName !== targetAgent.dirName);
+  const switchingAwayFromPrevPrompt =
+    Boolean(existingManifest?.promptTargetPath) && existingManifest.promptTargetPath !== promptTargetPath;
+  const mcpServersRemoved = [];
+  if (existingManifest?.mcpServers && preloadedMcpObj?.mcpServers) {
+    for (const [prevKey, prevExpected] of Object.entries(existingManifest.mcpServers)) {
+      if (Object.hasOwn(mcpServersToAdd, prevKey)) continue;
+      const cur = preloadedMcpObj.mcpServers[prevKey];
+      if (!cur) continue;
+      const curScript = toPosix(String(cur.args?.at(-1) || '')).toLowerCase();
+      const expScript = toPosix(String(prevExpected?.args?.at(-1) || '')).toLowerCase();
+      if (curScript === expScript) mcpServersRemoved.push(prevKey);
+    }
+  }
+  const detached =
+    mcpServersRemoved.length > 0 || switchingAwayFromPrevAgent || switchingAwayFromPrevPrompt
+      ? {
+          mcpServersRemoved,
+          agent: switchingAwayFromPrevAgent ? existingManifest.agent.dirName : null,
+          promptTargetPath: switchingAwayFromPrevPrompt ? existingManifest.promptTargetPath : null,
+        }
+      : null;
+
   const plan = {
     dryRun,
     version: VERSION,
@@ -745,6 +770,7 @@ async function runInstall(flags) {
           hookKey: HOOK_KEY,
         },
     promptTargetPath,
+    detached,
     workflowSelfGuard: Boolean(flags['workflow-self-guard']),
     thresholds: {
       thresholdTokens: effThreshold,
@@ -767,6 +793,13 @@ async function runInstall(flags) {
         console.log(`Agent Hooks  : none`);
       }
       console.log(`Prompt Fence : ${promptTargetPath || '(skipped)'}`);
+      if (detached) {
+        const parts = [];
+        if (detached.mcpServersRemoved.length) parts.push(`mcp=[${detached.mcpServersRemoved.join(', ')}]`);
+        if (detached.agent) parts.push(`agent=${detached.agent}`);
+        if (detached.promptTargetPath) parts.push(`prompt=${detached.promptTargetPath}`);
+        console.log(`Detach Prev  : ${parts.join(' | ')}`);
+      }
       console.log('No files were modified (dry-run). Re-run without --dry-run to apply.');
     }
     return;
@@ -776,11 +809,6 @@ async function runInstall(flags) {
   const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
   const backupRoot = path.join(p.configDir, '.backups', `agy-relay-memory-${stamp}`);
   const backedUp = new Set();
-  const switchingAwayFromPrevAgent =
-    Boolean(existingManifest?.agent) &&
-    (targetAgent.action === 'none' || existingManifest.agent.dirName !== targetAgent.dirName);
-  const switchingAwayFromPrevPrompt =
-    Boolean(existingManifest?.promptTargetPath) && existingManifest.promptTargetPath !== promptTargetPath;
 
   backupFile(p.mcpConfigPath, backupRoot, p.geminiDir, backedUp);
   if (switchingAwayFromPrevAgent && !existingManifest.agent.createdAgentDir) {

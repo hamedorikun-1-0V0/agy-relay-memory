@@ -218,17 +218,36 @@ export function detectBlockingLiveActivities(convId, preloadedSteps = null) {
     }
     const stepTimeMs = s.created_at ? Date.parse(s.created_at) : NaN;
     const isFresh = !Number.isFinite(stepTimeMs) || stepTimeMs >= staleCutoffMs;
-    const textBlob = `${s.content || ''}\n${s.output || ''}`;
-    const pairedCall = s.type === 'GENERIC' ? pendingCalls.shift() || null : null;
+    const isToolOutputStep = s.type === 'GENERIC' || s.source === 'TOOL';
+    const isSystemStep = s.type === 'SYSTEM_MESSAGE' || s.source === 'SYSTEM' || s.source === 'SYSTEM_SDK';
+    const pairedCall = isToolOutputStep ? pendingCalls.shift() || null : null;
 
     if (i >= startIdx) {
-      if (isFresh && !pairedCall?.isDaemon) {
-        for (const m of textBlob.matchAll(/^Tool is running as a background task with task id:\s*([A-Za-z0-9_./:-]+)\r?$/gm)) {
-          runningTasks.add(m[1].trim());
-        }
+      // Only match top-anchored host background-launch headers on genuine tool return steps,
+      // never quoted examples inside read_file / write_file / assistant prose / user messages.
+      const nonBgTools = new Set([
+        'read_file',
+        'view_file',
+        'write_file',
+        'write_to_file',
+        'edit_file',
+        'replace_file_content',
+        'multi_replace_file_content',
+      ]);
+      if (isFresh && isToolOutputStep && !pairedCall?.isDaemon && !nonBgTools.has(pairedCall?.toolName || '')) {
+        const outText = String(s.output ?? '');
+        const m = /^(?:(?:Created|Completed) At:[^\r\n]*\r?\n)*Tool is running as a background task with task id:\s*([A-Za-z0-9_./:-]+)\r?(?:\n|$)/.exec(
+          outText
+        );
+        if (m) runningTasks.add(m[1].trim());
       }
-      for (const m of textBlob.matchAll(/Task id "([^"]+)"\s+(?:finished|failed|was\s+cancel(?:l)?ed|was\s+killed|was\s+stopped|was\s+terminated)\b/gi)) {
-        runningTasks.delete(m[1].trim());
+      if (isSystemStep) {
+        const sysText = String(s.content || '');
+        for (const m of sysText.matchAll(
+          /Task id "([^"]+)"\s+(?:finished|failed|was\s+cancel(?:l)?ed|was\s+killed|was\s+stopped|was\s+terminated)\b/gi
+        )) {
+          runningTasks.delete(m[1].trim());
+        }
       }
     }
 

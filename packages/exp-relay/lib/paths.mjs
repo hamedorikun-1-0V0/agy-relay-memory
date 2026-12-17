@@ -24,6 +24,7 @@ export const SUMMARY_DB_PATH = path.join(AGY_ROOT, 'conversation_summaries.db');
 
 export const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 export const INFLIGHT_LOCK_MAX_AGE_MS = 10 * 60 * 1000;
+export const INFLIGHT_LOCK_GRACE_MS = 5000;
 
 export const DEFAULT_CONFIG = {
   thresholdTokens: 400000,         // 400k regular line: triggers once a turn runs >= minToolStepsAfterHuman tool steps
@@ -224,11 +225,17 @@ export function isProcessAlive(pid) {
 }
 
 function inspectInflightLockFile(lockFile, maxAgeMs = INFLIGHT_LOCK_MAX_AGE_MS) {
+  let mtimeMs = 0;
   try {
     const st = fs.statSync(lockFile);
+    mtimeMs = st.mtimeMs;
     const raw = fs.readFileSync(lockFile, 'utf8').trim();
+    if (!raw) {
+      // Newly created lock file whose payload bytes have not been flushed yet: keep a short grace period.
+      return { exists: true, alive: Date.now() - mtimeMs <= INFLIGHT_LOCK_GRACE_MS, pid: 0, startedAt: mtimeMs, raw: '' };
+    }
     let pid = 0;
-    let startedAt = st.mtimeMs;
+    let startedAt = mtimeMs;
     if (raw.startsWith('{')) {
       const parsed = JSON.parse(raw);
       pid = Number(parsed?.pid) || 0;
@@ -236,12 +243,17 @@ function inspectInflightLockFile(lockFile, maxAgeMs = INFLIGHT_LOCK_MAX_AGE_MS) 
     } else {
       pid = Number.parseInt(raw, 10) || 0;
     }
+    if (pid <= 0) {
+      return { exists: true, alive: Date.now() - mtimeMs <= INFLIGHT_LOCK_GRACE_MS, pid: 0, startedAt, raw };
+    }
     const expired = Date.now() - startedAt > maxAgeMs;
     const alive = !expired && isProcessAlive(pid);
     return { exists: true, alive, pid, startedAt, raw };
   } catch (err) {
     if (err?.code === 'ENOENT') return { exists: false, alive: false, pid: 0, startedAt: 0, raw: '' };
-    return { exists: true, alive: false, pid: 0, startedAt: 0, raw: '' };
+    // Treat transient read/parse errors on a brand-new lock file conservatively so concurrent wx writes are never unlinked.
+    const withinGrace = mtimeMs > 0 && Date.now() - mtimeMs <= INFLIGHT_LOCK_GRACE_MS;
+    return { exists: true, alive: withinGrace, pid: 0, startedAt: mtimeMs, raw: '' };
   }
 }
 

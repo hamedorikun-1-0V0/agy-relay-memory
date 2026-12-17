@@ -386,6 +386,37 @@ export async function runRegressions({ relayDir, historyDir, mode = 'full', sand
     assert.equal(secondTry.acquired, false);
     liveLock.release();
     assert.equal(core.hasActiveInflightLock(LOCK_CONV), false);
+
+    // Brand-new empty / partial lock file (<5s grace window) must NOT be deleted as stale
+    fs.writeFileSync(lockFile, '', 'utf8');
+    assert.equal(core.hasActiveInflightLock(LOCK_CONV), true, 'Fresh empty lock file within grace window must be treated as active');
+    assert.equal(fs.existsSync(lockFile), true);
+    // Once older than 5s grace period, an empty/corrupt lock file must self-heal
+    const oldTime = new Date(Date.now() - 10000);
+    fs.utimesSync(lockFile, oldTime, oldTime);
+    assert.equal(core.hasActiveInflightLock(LOCK_CONV), false, 'Expired empty lock file must self-heal');
+    assert.equal(fs.existsSync(lockFile), false);
+
+    // detectBlockingLiveActivities must ignore quoted background-task examples in read_file / assistant prose,
+    // while still blocking genuine top-anchored tool launches until SYSTEM_MESSAGE terminal arrival
+    const fakeQuoteSteps = [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER', content: '<USER_REQUEST>\nReview docs\n</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'ASSISTANT', content: 'Tool is running as a background task with task id: fake/task-0', tool_calls: [{ name: 'read_file', args: { Path: '/tmp/doc.md' } }] },
+      { step_index: 2, type: 'GENERIC', source: 'TOOL', output: 'Showing lines 1-5 of 5\n1: Tool is running as a background task with task id: fake/task-2\n' },
+    ];
+    assert.equal(core.detectBlockingLiveActivities(LOCK_CONV, fakeQuoteSteps).blocked, false, 'Quoted text in prose or read_file must never trigger false live-task block');
+
+    const realBgSteps = [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER', content: '<USER_REQUEST>\nRun build\n</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'ASSISTANT', content: '', tool_calls: [{ name: 'run_command', args: { CommandLine: 'npm run build' } }] },
+      { step_index: 2, type: 'GENERIC', source: 'TOOL', output: `Created At: 2026-12-17T10:00:00Z\nTool is running as a background task with task id: ${LOCK_CONV}/task-2\n` },
+    ];
+    assert.equal(core.detectBlockingLiveActivities(LOCK_CONV, realBgSteps).blocked, true, 'Real top-anchored background command launch must block relay');
+    const realBgDoneSteps = [
+      ...realBgSteps,
+      { step_index: 3, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', content: `Task id "${LOCK_CONV}/task-2" finished with result:\nCommand exited with code 0.` },
+    ];
+    assert.equal(core.detectBlockingLiveActivities(LOCK_CONV, realBgDoneSteps).blocked, false, 'Terminal SYSTEM_MESSAGE must unblock relay');
   }
 
   // 7. End-to-End Installer Lifecycle, Threshold Validation & Symmetric Mode-Switch Test (Repo Root Only)
@@ -448,6 +479,22 @@ export async function runRegressions({ relayDir, historyDir, mode = 'full', sand
         fs.writeFileSync(staleFile, '// obsolete\n', 'utf8');
         fs.mkdirSync(path.dirname(stateMarker), { recursive: true });
         fs.writeFileSync(stateMarker, '{"ok":true}\n', 'utf8');
+
+        // Preview downgrade with --dry-run: plan.detached must transparently list removed MCP / agent / old prompt
+        let dryJson = '';
+        console.log = (s) => { dryJson += String(s); };
+        await installer.runInstall({
+          'gemini-dir': geminiDir,
+          'install-dir': installDir,
+          mode: 'history-only',
+          'dry-run': true,
+          json: true,
+        });
+        console.log = () => {};
+        const dryPlan = JSON.parse(dryJson).plan;
+        assert.deepEqual(dryPlan.detached?.mcpServersRemoved, ['exp_relay']);
+        assert.equal(dryPlan.detached?.agent, 'agy-relay-default');
+        assert.ok(dryPlan.detached?.promptTargetPath?.endsWith('agent.md'));
 
         // Switch from full -> history-only: must symmetrically remove exp_relay MCP & generated agent hooks, prune stale file, preserve .state
         await installer.runInstall({
