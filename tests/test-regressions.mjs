@@ -417,6 +417,292 @@ export async function runRegressions({ relayDir, historyDir, mode = 'full', sand
       { step_index: 3, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', content: `Task id "${LOCK_CONV}/task-2" finished with result:\nCommand exited with code 0.` },
     ];
     assert.equal(core.detectBlockingLiveActivities(LOCK_CONV, realBgDoneSteps).blocked, false, 'Terminal SYSTEM_MESSAGE must unblock relay');
+
+    // W26 Regression A: GENERIC step storing launch notice in `content` (with no `output`, source='MODEL')
+    // + `schedule` one-shot TimerCondition="any" silent host cancellation upon another task's SYSTEM_MESSAGE
+    const nowIso = new Date().toISOString();
+    const w26LiveSteps = [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: nowIso, content: '<USER_REQUEST>\nAudit workflow\n</USER_REQUEST>' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        created_at: nowIso,
+        tool_calls: [{ name: 'run_workflow', args: { Description: 'Audit 1' } }],
+      },
+      {
+        step_index: 2,
+        type: 'GENERIC',
+        source: 'MODEL',
+        created_at: nowIso,
+        content: `Created At: ${nowIso}\nTool is running as a background task with task id: ${LOCK_CONV}/task-244\nTask Description: Audit 1`,
+      },
+      {
+        step_index: 3,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        created_at: nowIso,
+        tool_calls: [
+          { name: 'run_workflow', args: { Description: 'Audit 2' } },
+          { name: 'schedule', args: { DurationSeconds: '240', Prompt: '"Wait for audits"', TimerCondition: '"any"' } },
+        ],
+      },
+      {
+        step_index: 4,
+        type: 'GENERIC',
+        source: 'MODEL',
+        created_at: nowIso,
+        content: `Created At: ${nowIso}\nTool is running as a background task with task id: ${LOCK_CONV}/task-256\nTask Description: Audit 2`,
+      },
+      {
+        step_index: 5,
+        type: 'GENERIC',
+        source: 'MODEL',
+        created_at: nowIso,
+        content: `Created At: ${nowIso}\nTool is running as a background task with task id: ${LOCK_CONV}/task-258\nTask Description: Timer: 4m`,
+      },
+      // task-244 finishes (host silently cancels TimerCondition="any" task-258 without emitting a cancelled SYSTEM_MESSAGE)
+      {
+        step_index: 6,
+        type: 'SYSTEM_MESSAGE',
+        source: 'SYSTEM',
+        created_at: nowIso,
+        content: `[Message] timestamp=${nowIso} sender=${LOCK_CONV}/task-244 priority=MESSAGE_PRIORITY_HIGH content=Task id "${LOCK_CONV}/task-244" finished with result:\nDone 1`,
+      },
+    ];
+    const w26MidCheck = core.detectBlockingLiveActivities(LOCK_CONV, w26LiveSteps);
+    assert.equal(w26MidCheck.blocked, true, 'GENERIC s.content background workflow task-256 must block relay');
+    assert.ok(w26MidCheck.reason.includes(`${LOCK_CONV}/task-256`), 'Blocking reason must report active task-256');
+    assert.ok(!w26MidCheck.reason.includes('task-258'), 'TimerCondition="any" timer must auto-retire once task-244 message arrives');
+
+    const w26After256Done = [
+      ...w26LiveSteps,
+      {
+        step_index: 7,
+        type: 'SYSTEM_MESSAGE',
+        source: 'SYSTEM',
+        created_at: nowIso,
+        content: `[Message] timestamp=${nowIso} sender=${LOCK_CONV}/task-256 priority=MESSAGE_PRIORITY_HIGH content=Task id "${LOCK_CONV}/task-256" finished with result:\nDone 2`,
+      },
+    ];
+    assert.equal(
+      core.detectBlockingLiveActivities(LOCK_CONV, w26After256Done).blocked,
+      false,
+      'Once task-256 finishes and TimerCondition="any" timer already retired, relay must unblock'
+    );
+
+    // One-shot schedule timer with TimerCondition="never" must block while pending, then unblock when its own [Message] fires
+    const timerNeverSteps = [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: nowIso, content: '<USER_REQUEST>\nWait 60s\n</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', created_at: nowIso, tool_calls: [{ name: 'schedule', args: { DurationSeconds: '60', Prompt: '"Check status"', TimerCondition: '"never"' } }] },
+      { step_index: 2, type: 'GENERIC', source: 'MODEL', created_at: nowIso, content: `Created At: ${nowIso}\nTool is running as a background task with task id: ${LOCK_CONV}/task-90\n` },
+    ];
+    assert.equal(core.detectBlockingLiveActivities(LOCK_CONV, timerNeverSteps).blocked, true, 'Active TimerCondition="never" timer must block');
+    const timerFiredSteps = [
+      ...timerNeverSteps,
+      { step_index: 3, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', created_at: nowIso, content: `[Message] timestamp=${nowIso} sender=${LOCK_CONV}/task-90 priority=MESSAGE_PRIORITY_HIGH content=Check status` },
+    ];
+    assert.equal(core.detectBlockingLiveActivities(LOCK_CONV, timerFiredSteps).blocked, false, 'Fired one-shot timer [Message] must retire timer');
+
+    // W26 Regression B: PostInvocation 99-lock vs late background task_result arrival race (zero dual-side stall & zero double-window)
+    {
+      const hookMod = await importMod(relayDir, 'relay-hook-impl.mjs');
+      const workerMod = await importMod(relayDir, 'relay-worker.mjs');
+      const RACE_CONV = 'deadbeef-dead-4eef-8eef-deadbeef0026';
+      const raceLogDir = path.join(process.env.AGY_HOME, 'brain', RACE_CONV, '.system_generated', 'logs');
+      fs.mkdirSync(raceLogDir, { recursive: true });
+      const baseRaceSteps = [
+        { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: nowIso, content: '<USER_REQUEST>\nRun audit\n</USER_REQUEST>' },
+        { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', created_at: nowIso, tool_calls: [{ name: 'read_file', args: { Path: '/tmp/a.txt' } }] },
+        { step_index: 2, type: 'GENERIC', source: 'MODEL', created_at: nowIso, content: 'Showing lines 1-1 of 1\n1: ok' },
+      ];
+      fs.writeFileSync(
+        path.join(raceLogDir, 'transcript_full.jsonl'),
+        baseRaceSteps.map((s) => JSON.stringify(s)).join('\n') + '\n',
+        'utf8'
+      );
+      core.saveSessionMeta(RACE_CONV, {
+        window: 1,
+        isSubagent: false,
+        hasExpRelayMcp: true,
+        mcpCheckedAt: Date.now(),
+        lastHumanStepSeen: 0,
+        nudgeCountInWindow: 1,
+      });
+      const savedEntry = core.validateAndAppendState(
+        RACE_CONV,
+        {
+          task_id: 'race-test',
+          title: 'Race test state',
+          status: 'in_progress',
+          text: 'Saved before late task completion',
+          next_step: 'Continue in W2',
+        },
+        { reuse: true }
+      );
+      const armedPath = path.join(core.STATE_ROOT, `relay-armed-${RACE_CONV}.json`);
+      fs.writeFileSync(
+        armedPath,
+        JSON.stringify({ convId: RACE_CONV, fromWindow: 1, toWindow: 2, armedAt: Date.now(), stateRef: savedEntry.stateRef }),
+        'utf8'
+      );
+
+      // Step 1: PostInvocation consumes arm and locks nudgeCountInWindow = 99
+      const postOut = await hookMod.run({ hookEventName: 'PostInvocation', conversationId: RACE_CONV });
+      assert.equal(postOut.terminationBehavior, 'terminate');
+      assert.equal(core.loadSessionMeta(RACE_CONV).nudgeCountInWindow, 99);
+
+      // Step 2: Without any new transcript activity, PreInvocation keeps terminating
+      const preIdle = await hookMod.run({ hookEventName: 'PreInvocation', conversationId: RACE_CONV, workspacePaths: [] });
+      assert.equal(preIdle.terminationBehavior, 'terminate', '99-lock must hold when no post-save activity arrived');
+
+      // Step 3: Late background task_result arrives 140ms later BEFORE worker creates/delivers new window!
+      const lateRaceSteps = [
+        ...baseRaceSteps,
+        {
+          step_index: 3,
+          type: 'SYSTEM_MESSAGE',
+          source: 'SYSTEM',
+          created_at: nowIso,
+          content: `[Message] timestamp=${nowIso} sender=${RACE_CONV}/task-999 priority=MESSAGE_PRIORITY_HIGH content=Task id "${RACE_CONV}/task-999" finished with result:\nLate audit report`,
+        },
+      ];
+      fs.writeFileSync(
+        path.join(raceLogDir, 'transcript_full.jsonl'),
+        lateRaceSteps.map((s) => JSON.stringify(s)).join('\n') + '\n',
+        'utf8'
+      );
+
+      const preAfterLate = await hookMod.run({ hookEventName: 'PreInvocation', conversationId: RACE_CONV, workspacePaths: [] });
+      assert.notEqual(
+        preAfterLate.terminationBehavior,
+        'terminate',
+        'PreInvocation must unlock 99-lock and let model process late task_result instead of deadlocking'
+      );
+      assert.ok(core.loadSessionMeta(RACE_CONV).nudgeCountInWindow < 90, 'Unlocked session must not stay at 99 or 90');
+
+      // Step 4: Concurrent/delayed relay-worker must abort cleanly without calling StartCascade / SendUserCascadeMessage and without re-locking to 90
+      let rpcSentSeed = false;
+      await assert.rejects(
+        () =>
+          workerMod.runRelay(RACE_CONV, 'model', {
+            stateRef: savedEntry.stateRef,
+            getQuota: async () => ({ quotaPct: 80 }),
+            focus: async () => ({ switched: 0 }),
+            callLsRpc: async (method) => {
+              if (method === 'GetCascadeTrajectory') {
+                return {
+                  status: 'CASCADE_RUN_STATUS_IDLE',
+                  trajectory: {
+                    metadata: { workspaceUris: ['file:///workspace/test'] },
+                    executorMetadatas: [{ requestOverrideConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M37' } } }],
+                  },
+                };
+              }
+              if (method === 'SendUserCascadeMessage') rpcSentSeed = true;
+              return { cascadeId: 'deadbeef-dead-4eef-8eef-deadbeef0027' };
+            },
+          }),
+        /源窗口已因新消息恢复运行|登记后出现新的发言、工具结果或历史改写/
+      );
+      assert.equal(rpcSentSeed, false, 'Aborted worker must never deliver seed message to a duplicate window');
+      const finalRaceMeta = core.loadSessionMeta(RACE_CONV);
+      assert.equal(finalRaceMeta.pendingRelayId ?? null, null, 'Aborted worker must not leave dangling pendingRelayId');
+      assert.equal(finalRaceMeta.relayedToId ?? null, null, 'Aborted worker must not mark source window relayed');
+      assert.ok((finalRaceMeta.nudgeCountInWindow || 0) < 90, 'Recoverable worker abort must not silence window with nudgeCount=90');
+
+      // Interleaving 2: Worker catches frontier drift FIRST (downgrading 99 -> 1) before PreInvocation runs
+      core.saveSessionMeta(RACE_CONV, { nudgeCountInWindow: 99, postRelayLockedAt: Date.now(), postRelayUnlockedAt: null });
+      await assert.rejects(
+        () =>
+          workerMod.runRelay(RACE_CONV, 'model', {
+            stateRef: savedEntry.stateRef,
+            getQuota: async () => ({ quotaPct: 80 }),
+            focus: async () => ({ switched: 0 }),
+            callLsRpc: async () => ({
+              status: 'CASCADE_RUN_STATUS_IDLE',
+              trajectory: {
+                metadata: { workspaceUris: ['file:///workspace/test'] },
+                executorMetadatas: [{ requestOverrideConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M37' } } }],
+              },
+            }),
+          }),
+        /登记后出现新的发言、工具结果或历史改写/
+      );
+      assert.equal(core.loadSessionMeta(RACE_CONV).nudgeCountInWindow, 1, 'Worker-first recoverable abort must reset 99 -> 1 instead of 90');
+      const preAfterWorkerAbort = await hookMod.run({ hookEventName: 'PreInvocation', conversationId: RACE_CONV, workspacePaths: [] });
+      assert.notEqual(preAfterWorkerAbort.terminationBehavior, 'terminate', 'Subsequent PreInvocation must resume normally after worker-first abort');
+
+      // Interleaving 3: Once worker has claimed pendingRelayId / relayedToId, late PreInvocation MUST terminate (no split-brain)
+      core.saveSessionMeta(RACE_CONV, {
+        nudgeCountInWindow: 99,
+        postRelayLockedAt: Date.now(),
+        pendingRelayId: 'deadbeef-dead-4eef-8eef-deadbeef0028',
+      });
+      const preAfterClaimed = await hookMod.run({ hookEventName: 'PreInvocation', conversationId: RACE_CONV, workspacePaths: [] });
+      assert.equal(preAfterClaimed.terminationBehavior, 'terminate', 'Claimed relay target must strictly terminate late source invocations');
+    }
+
+    // Local timestamp rendering in handoff documents and exp_relay/history (with ADDITIONAL_METADATA fallback & graceful degradation)
+    assert.equal(core.formatLocalTimestamp(''), '');
+    assert.equal(core.formatLocalTimestamp('not-a-date'), '');
+    const TS_CONV = 'deadbeef-dead-4eef-8eef-deadbeef0002';
+    const tsLogDir = path.join(process.env.AGY_HOME, 'brain', TS_CONV, '.system_generated', 'logs');
+    fs.mkdirSync(tsLogDir, { recursive: true });
+    const t0Iso = '2026-12-16T08:15:00Z';
+    const t2Iso = '2026-12-16T10:30:00Z';
+    const t4Iso = '2026-12-17T14:45:00+08:00';
+    const t6Iso = '2026-12-18T14:20:00Z';
+    const tsSteps = [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER', created_at: t0Iso, content: '<USER_REQUEST>\nOrigin requirement alpha\n</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'ASSISTANT', created_at: '2026-12-16T08:16:00Z', content: 'Acknowledged alpha.', tool_calls: [] },
+      { step_index: 2, type: 'USER_INPUT', source: 'USER', created_at: t2Iso, content: '<USER_REQUEST>\nEarlier trail message beta\n</USER_REQUEST>' },
+      { step_index: 3, type: 'PLANNER_RESPONSE', source: 'ASSISTANT', created_at: '2026-12-16T10:31:00Z', content: 'Acknowledged beta.', tool_calls: [] },
+      // Missing created_at on USER_INPUT must fall back to ADDITIONAL_METADATA local time
+      {
+        step_index: 4,
+        type: 'USER_INPUT',
+        source: 'USER',
+        content: `<USER_REQUEST>\nFallback metadata turn gamma\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: ${t4Iso}.\n</ADDITIONAL_METADATA>`,
+      },
+      { step_index: 5, type: 'PLANNER_RESPONSE', source: 'ASSISTANT', created_at: '2026-12-17T06:46:00Z', content: 'Acknowledged gamma.', tool_calls: [] },
+      // Missing timestamp altogether must degrade cleanly without empty brackets
+      { step_index: 6, type: 'USER_INPUT', source: 'USER', content: '<USER_REQUEST>\nTimeless turn delta\n</USER_REQUEST>' },
+      { step_index: 7, type: 'PLANNER_RESPONSE', source: 'ASSISTANT', content: 'Acknowledged delta.', tool_calls: [] },
+      { step_index: 8, type: 'USER_INPUT', source: 'USER', created_at: t6Iso, content: '<USER_REQUEST>\nLatest turn epsilon\n</USER_REQUEST>' },
+      { step_index: 9, type: 'PLANNER_RESPONSE', source: 'ASSISTANT', created_at: '2026-12-18T14:21:00Z', content: 'Acknowledged epsilon.', tool_calls: [] },
+    ];
+    fs.writeFileSync(
+      path.join(tsLogDir, 'transcript.jsonl'),
+      tsSteps.map((s) => JSON.stringify(s)).join('\n') + '\n',
+      'utf8'
+    );
+    const docs = core.prepareRelayDocuments(TS_CONV, {
+      isMidTurn: true,
+      config: { ...core.loadConfig(), recentDialogueTurns: 3 },
+      nextConvId: 'deadbeef-dead-4eef-8eef-deadbeef0003',
+    });
+    const seedText = docs.seed({ handoffPath: '/tmp/handoff-to-w2.md', notesPaths: ['/tmp/handoff-to-w2.notes.md'] });
+    const f0 = core.formatLocalTimestamp(t0Iso);
+    const f2 = core.formatLocalTimestamp(t2Iso);
+    const f4 = core.formatLocalTimestamp(t4Iso);
+    const f6 = core.formatLocalTimestamp(t6Iso);
+    assert.ok(seedText.includes(`\`#W1:8\` · ${f6}`), 'Seed card latest turn must include local timestamp');
+    assert.ok(docs.handoffText.includes(`### 👤 用户（\`#W1:4\` · ${f4}）`), 'Dialogue window must render ADDITIONAL_METADATA fallback timestamp');
+    assert.ok(docs.handoffText.includes(`### 👤 用户（\`#W1:6\`）`), 'Timeless turn must degrade cleanly without empty separator');
+    assert.ok(!docs.handoffText.includes('`#W1:6` · '), 'Timeless turn must not emit dangling separator');
+    assert.ok(docs.handoffText.includes(`- \`#W1:2\` [${f2}] Earlier trail message beta`), 'Earlier trail must include local timestamp');
+    assert.ok(docs.handoffText.includes(`\`#W1:0\` · ${f0}`), 'Origin section must include local timestamp');
+
+    const chainMod = await importMod(relayDir, path.join('history', 'chain.mjs'));
+    const histSearch = chainMod.history(TS_CONV, { action: 'search', query: 'gamma' });
+    assert.ok(histSearch.includes(`[${f4}]`), 'history search must include formatted timestamp');
+    const histReadUsers = chainMod.history(TS_CONV, { action: 'read', ref: 'W1:4', context: 'users' });
+    assert.ok(histReadUsers.includes(`| ${f4} |`), 'history read header must include formatted timestamp');
+    assert.ok(histReadUsers.includes(`前一条 #W1:2 [${f2}]`), 'context=users previous human turn must include timestamp');
+    assert.ok(histReadUsers.includes('后续发言 #W1:6 ref='), 'context=users timeless turn must degrade cleanly');
+    const histReadAdj = chainMod.history(TS_CONV, { action: 'read', ref: 'W1:8', context: 'adjacent' });
+    assert.ok(histReadAdj.includes(`相邻 #9 [${core.formatLocalTimestamp('2026-12-18T14:21:00Z')}]`), 'context=adjacent must include timestamp');
   }
 
   // 7. End-to-End Installer Lifecycle, Threshold Validation & Symmetric Mode-Switch Test (Repo Root Only)

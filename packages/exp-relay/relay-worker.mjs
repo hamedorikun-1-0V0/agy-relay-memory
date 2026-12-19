@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { blockedDrafts, draftDirectory } from './drafts.mjs';
-import { verifyDelivery } from './progress.mjs';
+import { verifyDelivery, exclusive } from './progress.mjs';
 import {
   AGY_ROOT,
   STATE_ROOT,
@@ -36,6 +36,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function isChangingLogError(err) {
   return err?.code === 'CHANGING_LOG' || /日志正在更新/.test(String(err?.message || err));
+}
+
+function isRecoverableProgressAbort(err) {
+  const msg = String(err?.message || err);
+  return /登记后出现新的发言、工具结果或历史改写|写入时轨迹有更新|源窗口已因新消息恢复运行|尚未完成的后台任务|活跃 Swarm|换窗登记或并行操作尚未确认/.test(msg);
 }
 
 function isConnectRefusedOrReset(err) {
@@ -366,26 +371,23 @@ export async function runRelay(source, trigger = 'model', { callLsRpc = hostRpc,
         : { workspaceUris }),
       ...(agentScriptItem ? { agentScriptItem } : {}),
     };
-    verifyDelivery(sourceConvId,trigger,stateRef);
+    exclusive(sourceConvId, () => {
+      const cur = loadSessionMeta(sourceConvId);
+      if (cur.relayedToId) throw new Error(`源窗口已经完成换窗。目标 ${cur.relayedToId}`);
+      const wasUnlockedAfterLock =
+        !manual &&
+        Number(cur.postRelayLockedAt || 0) > 0 &&
+        (Number(cur.postRelayUnlockedAt || 0) >= Number(cur.postRelayLockedAt || 0) || (cur.nudgeCountInWindow || 0) < 99);
+      if (wasUnlockedAfterLock) {
+        throw new Error('源窗口已因新消息恢复运行，取消本次后台换窗。');
+      }
+      verifyDelivery(sourceConvId, trigger, stateRef);
+    });
     const startRes = pending
       ? { cascadeId: pending }
       : await retryShort('StartCascade', () => callLsRpc('StartCascade', startPayload, 10000), isConnectRefusedOrReset);
     const newCascadeId = String(startRes?.cascadeId || requestedId).toLowerCase();
     log('StartCascade succeeded', { newCascadeId, srcAgentName, srcProjectId });
-    // Once a target exists, even failure while producing the files must keep
-    // the target for the existing pending-delivery recovery path.
-    saveSessionMeta(sourceConvId,{pendingRelayId:newCascadeId});
-    saveSessionMeta(newCascadeId, {
-      window: nextWindow,
-      parentId: sourceConvId,
-      isSubagent: false,
-      consecutiveAutoRelays: nextConsecutive,
-      lastHumanStepSeen: -1,
-      seedTokensBaseline: 0,
-      nudgedAtStep: null,
-      nudgeCountInWindow: 0,
-    });
-
 
     const { documents, handoffArchivePath, notesPaths, seedPromptText, pages } = await retryShort(
       'prepareAndSaveRelayDocuments',
@@ -397,7 +399,31 @@ export async function runRelay(source, trigger = 'model', { callLsRpc = hostRpc,
       isChangingLogError
     );
 
-    verifyDelivery(sourceConvId,trigger,stateRef);
+    // Atomically claim delivery right before SendUserCascadeMessage under the same SQLite lock
+    // used by PreInvocation unlock, guaranteeing zero double-window race and zero deadlocked 99-lock.
+    exclusive(sourceConvId, () => {
+      const cur = loadSessionMeta(sourceConvId);
+      if (cur.relayedToId) throw new Error(`源窗口已经完成换窗。目标 ${cur.relayedToId}`);
+      const wasUnlockedAfterLock =
+        !manual &&
+        Number(cur.postRelayLockedAt || 0) > 0 &&
+        (Number(cur.postRelayUnlockedAt || 0) >= Number(cur.postRelayLockedAt || 0) || (cur.nudgeCountInWindow || 0) < 99);
+      if (wasUnlockedAfterLock) {
+        throw new Error('源窗口已因新消息恢复运行，取消本次后台换窗。');
+      }
+      verifyDelivery(sourceConvId, trigger, stateRef);
+      saveSessionMeta(sourceConvId, { pendingRelayId: newCascadeId });
+      saveSessionMeta(newCascadeId, {
+        window: nextWindow,
+        parentId: sourceConvId,
+        isSubagent: false,
+        consecutiveAutoRelays: nextConsecutive,
+        lastHumanStepSeen: -1,
+        seedTokensBaseline: 0,
+        nudgedAtStep: null,
+        nudgeCountInWindow: 0,
+      });
+    });
     try {
       await callLsRpc('SendUserCascadeMessage', {
         cascadeId: newCascadeId, items: [{ text: seedPromptText }], cascadeConfig,
@@ -460,16 +486,21 @@ export async function runRelay(source, trigger = 'model', { callLsRpc = hostRpc,
     }
     return newCascadeId;
   } catch (err) {
-    const meta = loadSessionMeta(sourceConvId);
-    if (!meta.relayedToId) {
-      const baseMsg = String(err?.message || err).split(/\r?\n/)[0].slice(0, 170);
-      const hint = !manual ? '（可查看 .state/relay-worker.log 排查，或稍后重新触发换窗）' : '';
-      const message = `${baseMsg}${hint}`.slice(0, 200);
-      saveSessionMeta(sourceConvId, {
-        nudgeCountInWindow: 90,
-        relayFailure: { at: Date.now(), message, pending: meta.pendingRelayId || null },
-      });
-    }
+    const recoverable = isRecoverableProgressAbort(err);
+    exclusive(sourceConvId, () => {
+      const meta = loadSessionMeta(sourceConvId);
+      if (!meta.relayedToId) {
+        const baseMsg = String(err?.message || err).split(/\r?\n/)[0].slice(0, 170);
+        const hint = !manual && !recoverable ? '（可查看 .state/relay-worker.log 排查，或稍后重新触发换窗）' : '';
+        const message = `${baseMsg}${hint}`.slice(0, 200);
+        const curNudge = meta.nudgeCountInWindow || 0;
+        const nextNudge = recoverable ? (curNudge >= 90 ? 1 : curNudge) : 90;
+        saveSessionMeta(sourceConvId, {
+          nudgeCountInWindow: nextNudge,
+          relayFailure: { at: Date.now(), message, pending: meta.pendingRelayId || null },
+        });
+      }
+    });
     log('FAILED relay worker', { sourceConvId, trigger, error: err?.stack || String(err) });
     throw err;
   } finally {

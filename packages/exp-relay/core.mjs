@@ -16,6 +16,7 @@ export {
   sliceUtf16Safe,
   estimateTokens,
   clip,
+  formatLocalTimestamp,
   ensureDirs,
   loadConfig,
   writeJsonAtomic,

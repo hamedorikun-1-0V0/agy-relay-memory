@@ -1,6 +1,6 @@
 // Adjacent human turns in a single, explicitly selected branch. No semantic
 // inference. Never follow relayedToId: a source can have multiple descendants.
-import {core,failure,summary} from './source.mjs'
+import {core,failure,formatLocalTimestamp,summary} from './source.mjs'
 import {readChanges} from './changes.mjs'
 
 const brief=(text,n=164)=>{
@@ -88,7 +88,8 @@ export function userContext(c,obj,args,scope) {
     const u=book.w.byStep.get(r.step)?.find(x=>x.field==='text'&&x.role==='user')
     if(!u)failure('MISSING_HUMAN','原话缺少可核对的正文出处')
     const warning=changeText(c,changes,u)
-    lines.push('  '+(dir<0?'前一条':'后续发言')+' #'+book.node.name+':'+u.step+' ref='+c.short(u.ref)+' '+brief(u.value))
+    const ts=formatLocalTimestamp(u.time)
+    lines.push('  '+(dir<0?'前一条':'后续发言')+' #'+book.node.name+':'+u.step+(ts?' ['+ts+']':'')+' ref='+c.short(u.ref)+' '+brief(u.value))
     if(warning)lines.push('    '+warning)
     preceding(book,r)
   }

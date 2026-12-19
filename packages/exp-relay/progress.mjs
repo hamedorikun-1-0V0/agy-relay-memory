@@ -152,6 +152,20 @@ export function verifyDelivery(id,trigger,ref){
   }
 }
 
+export function hasPostSaveActivity(id){
+  const entries=readStateEntries(id,false)
+  const r=receipt(id)
+  const latestManual=entries.findLast(x=>x.kind!=='auto')
+  if(r?.phase==='saved'&&r.frontier?.digest&&(!latestManual||r.stateRef===latestManual.stateRef)){
+    return frontier(id).digest!==r.frontier.digest
+  }
+  const lastEntry=entries.at(-1)
+  if(lastEntry&&Number.isInteger(lastEntry.through)&&lastEntry.through>=0){
+    return frontier(id).last>lastEntry.through
+  }
+  return false
+}
+
 export function mixedBatch(id,{anyRequest=false}={}){
   const steps=loadCanonicalSteps(id)
   const last=steps.findLast(r=>r.type==='PLANNER_RESPONSE'||r.type==='USER_INPUT')

@@ -1,5 +1,5 @@
 import {Corpus} from './records.mjs'
-import {failure} from './source.mjs'
+import {failure,formatLocalTimestamp} from './source.mjs'
 import {changeScope,changeText,userContext} from './users.mjs'
 
 export const readSchema={
@@ -43,7 +43,8 @@ function shortContext(c,obj,context) {
     const row=rows.get(step)?.find(x=>!x.ordinal)
     if(!row)continue
     const excerpt=Array.from(row.value.slice(0,320).replace(/\s+/g,' ')).slice(0,148).join('')
-    lines.push('  相邻 #'+step+' '+row.role+' ref='+c.short(row.ref)+' '+excerpt+(row.value.length>148?'…':''))
+    const ts=formatLocalTimestamp(row.time)
+    lines.push('  相邻 #'+step+(ts?' ['+ts+']':'')+' '+row.role+' ref='+c.short(row.ref)+' '+excerpt+(row.value.length>148?'…':''))
   }
   return lines
 }
@@ -100,7 +101,9 @@ export function renderRead(c,args) {
   const where=obj.window?'#'+obj.window+':'+obj.step:'Step '+obj.step
   const alias=obj.window?c.chain(c.base).filter(n=>n.scope&&n.window===Number(obj.window.slice(1))).map(n=>n.name+':'+obj.step):[]
   const kind=fieldNames[obj.field.split('.')[0]]??obj.field
+  const ts=formatLocalTimestamp(obj.time)
   const head=[where+' ['+obj.role+(obj.tool?':'+obj.tool:'')+'] '+kind,
+    ...(ts?[ts]:[]),
     'ref='+c.short(obj.ref),'源 '+obj.sid+' '+obj.filename+' L'+obj.line,
     '共 '+obj.total+' 字符（显示 '+obj.offset+'..'+obj.end+'）']
   if(obj.next)head.push('续读 ref='+openRef(c,obj.next)+' 或原 ref 去掉 +偏移后传 offset: '+obj.end)

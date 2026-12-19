@@ -219,10 +219,32 @@ export async function run(input = {},{fallback=spawnHardFallbackRelay}={}) {
         consecutiveAutoRelays: 0,
         nudgeCountInWindow: 0,
         nudgedAtStep: null,
+        postRelayUnlockedAt: Date.now(),
       });
     } else if ((meta.nudgeCountInWindow || 0) >= 99) {
-      writeDiag('PreInvocation_TerminatePostRelay', { convId });
-      return { terminationBehavior: 'terminate' };
+      const armedStillPending = fs.existsSync(path.join(STATE_ROOT, `relay-armed-${convId}.json`));
+      let unlockedMeta = null;
+      if (!meta.relayedToId && !meta.pendingRelayId && !armedStillPending) {
+        const { hasPostSaveActivity, exclusive } = await getProgress();
+        if (hasPostSaveActivity(convId)) {
+          unlockedMeta = exclusive(convId, () => {
+            const fresh = core.loadSessionMeta(convId);
+            if (fresh.relayedToId || fresh.pendingRelayId) return null;
+            return core.saveSessionMeta(convId, {
+              nudgeCountInWindow: 0,
+              nudgedAtStep: null,
+              postRelayUnlockedAt: Date.now(),
+            });
+          });
+        }
+      }
+      if (unlockedMeta) {
+        meta = unlockedMeta;
+        writeDiag('PreInvocation_UnlockPostArmActivity', { convId });
+      } else {
+        writeDiag('PreInvocation_TerminatePostRelay', { convId });
+        return { terminationBehavior: 'terminate' };
+      }
     }
 
     // A window that already relayed stays an ordinary conversation if the user comes back and talks in it:
@@ -363,7 +385,7 @@ export async function run(input = {},{fallback=spawnHardFallbackRelay}={}) {
         writeDiag('PostInvocation_SkipTerminateOnWorkerFailure', { convId, error: latestMeta.relayFailure?.message });
         return {};
       }
-      core.saveSessionMeta(convId, { nudgeCountInWindow: 99 });
+      core.saveSessionMeta(convId, { nudgeCountInWindow: 99, postRelayLockedAt: Date.now(), postRelayUnlockedAt: null });
       writeDiag('PostInvocation_TerminateOnArmed', { convId, toWindow: armed.toWindow });
       return {
         terminationBehavior: 'terminate',
@@ -383,7 +405,7 @@ export async function run(input = {},{fallback=spawnHardFallbackRelay}={}) {
       const curWin = chain[chain.length - 1]?.window || chain.length || 1;
       const nextWin = curWin + 1;
       try { core.writeAutoSnapshot(convId); } catch {}
-      core.saveSessionMeta(convId, { nudgeCountInWindow: 99 });
+      core.saveSessionMeta(convId, { nudgeCountInWindow: 99, postRelayLockedAt: Date.now(), postRelayUnlockedAt: null });
       fallback(convId);
       writeDiag('PostInvocation_HardFallbackRelay', { convId, toWindow: nextWin });
       return {

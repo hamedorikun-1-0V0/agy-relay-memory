@@ -7,6 +7,7 @@ import {
   loadConfig,
   clip,
   sliceUtf16Safe,
+  formatLocalTimestamp,
 } from './paths.mjs';
 import {
   HANDOFF_HEADER_MARKER,
@@ -176,6 +177,7 @@ function collectLineageArtifacts(convId) {
           window: node.window,
           step: r.step,
           ref: `W${node.window}:${r.step}`,
+          createdAt: r.createdAt || '',
           text: r.text,
           revokedReason: revokeReasonByKey.get(`W${node.window}:${r.step}`) || '',
           replies: [],
@@ -189,6 +191,7 @@ function collectLineageArtifacts(convId) {
             window: node.window,
             step: r.step,
             ref: `W${node.window}:${r.step}`,
+            createdAt: r.createdAt || '',
             text: r.text,
             isFinalReply: Boolean(r.isFinalReply),
             isRelayFarewell: Boolean(r.isRelayFarewell),
@@ -281,9 +284,10 @@ export function assembleWindowSeedPrompt(
   ];
 
   if (latestTurn) {
+    const latestTs = formatLocalTimestamp(latestTurn.createdAt);
     lines.push(
       '',
-      `## 最新用户请求（原话，\`#${latestTurn.ref}\`${latestTurn.stable ? ' · ref=' + latestTurn.stable : ''}｜${statusNote}）`,
+      `## 最新用户请求（原话，\`#${latestTurn.ref}\`${latestTs ? ' · ' + latestTs : ''}${latestTurn.stable ? ' · ref=' + latestTurn.stable : ''}｜${statusNote}）`,
       cutMultilineWithNote(latestTurn.text, 1600, 45, latestTurn.ref)
     );
   }
@@ -401,8 +405,9 @@ export function assembleHandoff(
       dialogueBlocks.push(`## 最近完整对话滑窗（最近 ${windowTurns.length} 轮人机交互原文，旧→新，保留原始分段）`);
       for (const t of windowTurns) {
         const revTag = t.revokedReason ? ` ⚠️【原话涉及后续变更，核对范围 · ${t.revokedReason}】` : '';
+        const turnTs = formatLocalTimestamp(t.createdAt);
         dialogueBlocks.push(
-          `### 👤 用户（\`#${t.ref}\`）${t.stable ? ' ref=' + t.stable : ''}${revTag}\n${cutMultilineWithNote(
+          `### 👤 用户（\`#${t.ref}\`${turnTs ? ' · ' + turnTs : ''}）${t.stable ? ' ref=' + t.stable : ''}${revTag}\n${cutMultilineWithNote(
             t.text,
             userCharCap,
             msgLineCap,
@@ -417,8 +422,9 @@ export function assembleHandoff(
           const farewell = t.replies.filter((r) => r.isRelayFarewell);
           if (finals.length > 0) {
             const rep = finals[finals.length - 1];
+            const repTs = formatLocalTimestamp(rep.createdAt);
             dialogueBlocks.push(
-              `### 🤖 助手回复（\`#${rep.ref}\`）${rep.stable ? ' ref=' + rep.stable : ''}\n${cutMultilineWithNote(
+              `### 🤖 助手回复（\`#${rep.ref}\`${repTs ? ' · ' + repTs : ''}）${rep.stable ? ' ref=' + rep.stable : ''}\n${cutMultilineWithNote(
                 rep.text,
                 replyCharCap,
                 msgLineCap + 15,
@@ -427,12 +433,14 @@ export function assembleHandoff(
             );
           } else if (midSyncs.length > 0) {
             const ms = midSyncs[midSyncs.length - 1];
-            dialogueBlocks.push(`> *🤖 \`#${ms.ref}\` 助手中途进度同步（尚未给出最终回答）：${clip(ms.text, 300)}*`);
+            const msTs = formatLocalTimestamp(ms.createdAt);
+            dialogueBlocks.push(`> *🤖 \`#${ms.ref}\`${msTs ? ' · ' + msTs : ''} 助手中途进度同步（尚未给出最终回答）：${clip(ms.text, 300)}*`);
           }
           if (farewell.length > 0) {
             const fw = farewell[farewell.length - 1];
+            const fwTs = formatLocalTimestamp(fw.createdAt);
             const tag = finals.length === 0 ? '换窗过渡招呼（本轮尚未给出最终回答）' : '换窗过渡招呼';
-            dialogueBlocks.push(`> *🤖 \`#${fw.ref}\` ${tag}：${clip(fw.text, 240)}*`);
+            dialogueBlocks.push(`> *🤖 \`#${fw.ref}\`${fwTs ? ' · ' + fwTs : ''} ${tag}：${clip(fw.text, 240)}*`);
           }
         }
       }
@@ -455,10 +463,12 @@ export function assembleHandoff(
           flatOrTrim.length > trailCharCap
             ? `${sliceUtf16Safe(flatOrTrim, 0, trailCharCap)}…（共 ${r.text.length} 字，查 \`history read ref="${r.ref}"\`）`
             : flatOrTrim;
+        const rTs = formatLocalTimestamp(r.createdAt);
+        const tsTag = rTs ? ` [${rTs}]` : '';
         if (r.revokedReason) {
-          trailLines.push(`- \`#${r.ref}\` ${body} ${r.stable ? 'ref=' + r.stable : ''} ⚠️ *（有变更 · ${r.revokedReason}）*`);
+          trailLines.push(`- \`#${r.ref}\`${tsTag} ${body} ${r.stable ? 'ref=' + r.stable : ''} ⚠️ *（有变更 · ${r.revokedReason}）*`);
         } else {
-          trailLines.push(`- \`#${r.ref}\` ${body}${r.stable ? ' ref=' + r.stable : ''}`);
+          trailLines.push(`- \`#${r.ref}\`${tsTag} ${body}${r.stable ? ' ref=' + r.stable : ''}`);
         }
       }
     }
@@ -486,13 +496,15 @@ export function assembleHandoff(
 
     let originSection = '';
     if (originTurn) {
+      const originTs = formatLocalTimestamp(originTurn.createdAt);
+      const originMeta = `\`#${originTurn.ref}\`${originTs ? ' · ' + originTs : ''}`;
       if (hasCompletedHistory && allTurns.length > 8) {
-        originSection = `## 会话最初起点备查（\`#${originTurn.ref}\`，早期任务已完结翻篇，当前主线以前方进行中任务与最近对话为准）\n- ${clip(
+        originSection = `## 会话最初起点备查（${originMeta}，早期任务已完结翻篇，当前主线以前方进行中任务与最近对话为准）\n- ${clip(
           originTurn.text,
           260
         )}（如需查早期背景可调 \`history read ref="${originTurn.ref}"\`）`;
       } else {
-        originSection = `## 任务起点（首条原始请求原话，\`#${originTurn.ref}\`）\n> 注：请分清项目、版本和变更范围，保留仍适用的限定条件。\n\n${cutMultilineWithNote(
+        originSection = `## 任务起点（首条原始请求原话，${originMeta}）\n> 注：请分清项目、版本和变更范围，保留仍适用的限定条件。\n\n${cutMultilineWithNote(
           originTurn.text,
           1800,
           45,

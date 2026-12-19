@@ -1,7 +1,7 @@
 // Chain search keeps the installed matcher and ordering by default. The
 // explicit field modes address individual calls instead of synthesized rows.
 import {Corpus} from './records.mjs'
-import {digest,summary,failure} from './source.mjs'
+import {digest,summary,failure,formatLocalTimestamp} from './source.mjs'
 import {anchor,extraPositions,navigation} from './positions.mjs'
 import {changeText} from './users.mjs'
 import {readChanges} from './changes.mjs'
@@ -46,7 +46,8 @@ export function pack(hits,{request,limit,through=0,identity,title,notes=[],forma
 
 function hitCard(c,x,query,changes) {
   const {item,input,brief,source,words,indirect}=x
-  const caption='- `#'+source+'` ['+item.role+(item.tool?':'+charClip(item.tool,42):'')+']'
+  const ts=formatLocalTimestamp(item.time)
+  const caption='- `#'+source+'` ['+item.role+(item.tool?':'+charClip(item.tool,42):'')+']'+(ts?' ['+ts+']':'')
   const nav=x.explicit?null:navigation({resolve:ref=>({item:ref===item.ref?item:input})},item,query)
   const first=nav?.primary[0]??anchor(item,words)
   const target=first.ref===item.ref?item:input

@@ -18,8 +18,9 @@ export function indexWindow(data) {
     const step=e.step_index,{line,rev}=data.rows.get(step)
     const ref=idOf(s.id,step,field,rev)
     assert.ok(!fields.has(ref))
+    const rawTime=e.created_at||parsed.get(step)?.createdAt||''
     const item={sid:s.id,window:s.window,chain:s.chain,ref,step,line,rev,field,role,type:e.type,
-      time:Date.parse(e.created_at),value,links:[],...extra}
+      time:Date.parse(rawTime),value,links:[],...extra}
     fields.set(ref,item)
     byStep.get(step).push(item)
     return item

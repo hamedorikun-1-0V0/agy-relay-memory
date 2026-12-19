@@ -9,8 +9,19 @@ import {
 } from './paths.mjs';
 
 const USER_REQ_RE = /<USER_REQUEST>\r?\n([\s\S]*?)\r?\n<\/USER_REQUEST>/;
+const LOCAL_TIME_META_RE = /The current local time is:\s*([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)/i;
 export const HANDOFF_HEADER_MARKER = '# 上下文交接（零摘要自动接力）';
 export const FORK_NOTICE_RE = /(?:<fork_notice>\s*)?This conversation was branched from a previous conversation \(ID:\s*([0-9a-fA-F-]{36})\)/;
+
+export function extractStepTimestamp(step) {
+  const raw = String(step?.created_at || '').trim();
+  if (raw && Number.isFinite(Date.parse(raw))) return raw;
+  if (step?.type === 'USER_INPUT') {
+    const m = LOCAL_TIME_META_RE.exec(String(step.content || ''));
+    if (m && Number.isFinite(Date.parse(m[1]))) return m[1];
+  }
+  return '';
+}
 
 export function extractCleanUserText(rawContent) {
   const raw = String(rawContent || '');
@@ -206,6 +217,7 @@ export function detectBlockingLiveActivities(convId, preloadedSteps = null) {
 
   const staleCutoffMs = Date.now() - 45 * 60 * 1000;
   const runningTasks = new Set();
+  const activeTimers = new Map();
   const pendingCalls = [];
   const liveBusinessWorkers = new Set();
   let sawNamedBusinessWorker = false;
@@ -215,16 +227,33 @@ export function detectBlockingLiveActivities(convId, preloadedSteps = null) {
     const s = steps[i];
     if (s.type === 'USER_INPUT') {
       pendingCalls.length = 0;
+      if (i >= startIdx && activeTimers.size > 0) {
+        for (const [timerId, spec] of [...activeTimers.entries()]) {
+          if (spec.conditionLower === 'any') {
+            activeTimers.delete(timerId);
+            runningTasks.delete(timerId);
+          }
+        }
+      }
     }
     const stepTimeMs = s.created_at ? Date.parse(s.created_at) : NaN;
     const isFresh = !Number.isFinite(stepTimeMs) || stepTimeMs >= staleCutoffMs;
     const isToolOutputStep = s.type === 'GENERIC' || s.source === 'TOOL';
     const isSystemStep = s.type === 'SYSTEM_MESSAGE' || s.source === 'SYSTEM' || s.source === 'SYSTEM_SDK';
-    const pairedCall = isToolOutputStep ? pendingCalls.shift() || null : null;
+    let pairedCall = null;
+    if (isToolOutputStep) {
+      const explicitName = String(s.tool_name || s.name || '').toLowerCase();
+      if (explicitName) {
+        const hitIdx = pendingCalls.findIndex((c) => c.toolName.toLowerCase() === explicitName);
+        pairedCall = hitIdx !== -1 ? pendingCalls.splice(hitIdx, 1)[0] : pendingCalls.shift() || null;
+      } else {
+        pairedCall = pendingCalls.shift() || null;
+      }
+    }
 
     if (i >= startIdx) {
       // Only match top-anchored host background-launch headers on genuine tool return steps,
-      // never quoted examples inside read_file / write_file / assistant prose / user messages.
+      // never quoted examples inside read_file / write_file / sync MCP calls / assistant prose / user messages.
       const nonBgTools = new Set([
         'read_file',
         'view_file',
@@ -233,20 +262,67 @@ export function detectBlockingLiveActivities(convId, preloadedSteps = null) {
         'edit_file',
         'replace_file_content',
         'multi_replace_file_content',
+        'call_mcp_tool',
       ]);
       if (isFresh && isToolOutputStep && !pairedCall?.isDaemon && !nonBgTools.has(pairedCall?.toolName || '')) {
-        const outText = String(s.output ?? '');
+        const outText = String(s.output ?? s.content ?? '');
         const m = /^(?:(?:Created|Completed) At:[^\r\n]*\r?\n)*Tool is running as a background task with task id:\s*([A-Za-z0-9_./:-]+)\r?(?:\n|$)/.exec(
           outText
         );
-        if (m) runningTasks.add(m[1].trim());
+        if (m) {
+          const taskId = m[1].trim();
+          runningTasks.add(taskId);
+          if (pairedCall?.timerSpec) {
+            activeTimers.set(taskId, {
+              launchedAtMs: stepTimeMs,
+              durationSec: pairedCall.timerSpec.durationSec,
+              condition: pairedCall.timerSpec.condition,
+              conditionLower: pairedCall.timerSpec.condition.toLowerCase(),
+            });
+          }
+        }
       }
       if (isSystemStep) {
         const sysText = String(s.content || '');
+        const finishedIds = new Set();
         for (const m of sysText.matchAll(
           /Task id "([^"]+)"\s+(?:finished|failed|was\s+cancel(?:l)?ed|was\s+killed|was\s+stopped|was\s+terminated)\b/gi
         )) {
-          runningTasks.delete(m[1].trim());
+          const tid = m[1].trim();
+          finishedIds.add(tid);
+          runningTasks.delete(tid);
+          activeTimers.delete(tid);
+        }
+        if (activeTimers.size > 0 && !sysText.includes('injected by a PreInvocation hook')) {
+          const senders = new Set();
+          for (const sm of sysText.matchAll(/\bsender=([A-Za-z0-9_./:-]+)/g)) {
+            senders.add(sm[1].trim());
+          }
+          const isAsyncDelivery = senders.size > 0 || finishedIds.size > 0 || /\[Message\]\s+timestamp=/i.test(sysText);
+          if (isAsyncDelivery) {
+            for (const [timerId, spec] of [...activeTimers.entries()]) {
+              if (senders.has(timerId)) {
+                activeTimers.delete(timerId);
+                runningTasks.delete(timerId);
+                continue;
+              }
+              if (spec.conditionLower === 'any') {
+                activeTimers.delete(timerId);
+                runningTasks.delete(timerId);
+                continue;
+              }
+              if (spec.condition && spec.conditionLower !== 'never') {
+                const cond = spec.condition;
+                const matched = [...senders, ...finishedIds].some(
+                  (id) => id === cond || id.endsWith('/' + cond)
+                );
+                if (matched) {
+                  activeTimers.delete(timerId);
+                  runningTasks.delete(timerId);
+                }
+              }
+            }
+          }
         }
       }
     }
@@ -265,13 +341,29 @@ export function detectBlockingLiveActivities(convId, preloadedSteps = null) {
               })()
             : tc?.args || {};
         const isDaemonCall = (tName === 'run_command' || tName === 'schedule') && isTruthyDaemonFlag(rawArgs?.IsDaemon);
-        pendingCalls.push({ toolName: tName, isDaemon: isDaemonCall });
+        let timerSpec = null;
+        if (tName === 'schedule' && !isDaemonCall && !unwrapStepArgValue(rawArgs?.CronExpression)) {
+          const rawDur = unwrapStepArgValue(rawArgs?.DurationSeconds);
+          const durNum = rawDur !== undefined && rawDur !== null && String(rawDur).trim() !== '' ? Number(rawDur) : NaN;
+          if (Number.isFinite(durNum) && durNum >= 0) {
+            const condStr = String(unwrapStepArgValue(rawArgs?.TimerCondition) || 'never').trim();
+            timerSpec = { durationSec: durNum, condition: condStr };
+          }
+        }
+        pendingCalls.push({ toolName: tName, isDaemon: isDaemonCall, timerSpec });
 
         if (i >= startIdx) {
           const actionVal = String(unwrapStepArgValue(rawArgs?.Action ?? rawArgs?.action) || '').trim().toLowerCase();
           const taskIdVal = String(unwrapStepArgValue(rawArgs?.TaskId ?? rawArgs?.task_id) || '').trim();
           if (tName === 'manage_task' && actionVal === 'kill' && taskIdVal) {
             runningTasks.delete(taskIdVal);
+            activeTimers.delete(taskIdVal);
+            for (const tid of [...runningTasks]) {
+              if (tid.endsWith('/' + taskIdVal)) {
+                runningTasks.delete(tid);
+                activeTimers.delete(tid);
+              }
+            }
           }
           const isSwarmManage = tName === 'swarm' || tName.includes('swarm_manage');
           if (isSwarmManage) {
@@ -335,6 +427,16 @@ export function detectBlockingLiveActivities(convId, preloadedSteps = null) {
             }
           }
         }
+      }
+    }
+  }
+
+  if (activeTimers.size > 0) {
+    const nowMs = Date.now();
+    for (const [timerId, spec] of [...activeTimers.entries()]) {
+      if (Number.isFinite(spec.launchedAtMs) && nowMs > spec.launchedAtMs + (spec.durationSec + 15) * 1000) {
+        activeTimers.delete(timerId);
+        runningTasks.delete(timerId);
       }
     }
   }
@@ -446,6 +548,7 @@ function historyTaskResult(step, convId, window, launches) {
     isSelfReferential: false,
     writtenPaths: [],
     readPaths: [],
+    createdAt: extractStepTimestamp(step),
   };
 }
 
@@ -456,6 +559,7 @@ export function parseWindowRows(convId, windowNum, { includeTaskResults = false,
 
   for (const step of steps) {
     const idx = step.step_index;
+    const stepCreatedAt = extractStepTimestamp(step);
     if (includeTaskResults && step.type === 'SYSTEM_MESSAGE') {
       const task = historyTaskResult(step, convId, windowNum, launches);
       if (task) rows.push(task);
@@ -472,6 +576,7 @@ export function parseWindowRows(convId, windowNum, { includeTaskResults = false,
         role: 'user',
         isHuman: parsed.isHuman,
         isHandoffSeed: parsed.isHandoffSeed,
+        createdAt: stepCreatedAt,
         rawContent: String(step.content || ''),
         text: parsed.text,
       });
@@ -498,6 +603,7 @@ export function parseWindowRows(convId, windowNum, { includeTaskResults = false,
           role: 'assistant',
           isFinalReply,
           isRelayFarewell,
+          createdAt: stepCreatedAt,
           text: respText,
         });
       }
@@ -553,6 +659,7 @@ export function parseWindowRows(convId, windowNum, { includeTaskResults = false,
         readPaths: isError ? [] : matchedCall?.readPaths || [],
         isError,
         isSelfReferential: Boolean(matchedCall?.isSelfReferential),
+        createdAt: stepCreatedAt,
         text: step.error ? `${step.error}\n${rawOut}`.trim() : rawOut,
       });
       if (includeTaskResults) {

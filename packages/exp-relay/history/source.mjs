@@ -2,11 +2,12 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import {createHash} from 'node:crypto'
-import {BRAIN_DIR,sessionDirOf,loadSessionMeta,clip} from '../lib/paths.mjs'
+import {BRAIN_DIR,sessionDirOf,loadSessionMeta,clip,formatLocalTimestamp} from '../lib/paths.mjs'
 import {parseWindowRows} from '../lib/transcript.mjs'
 import {resolveHistoryChain} from '../lib/lineage.mjs'
 
-export const core={BRAIN_DIR,sessionDirOf,loadSessionMeta,clip,parseWindowRows,resolveHistoryChain}
+export const core={BRAIN_DIR,sessionDirOf,loadSessionMeta,clip,formatLocalTimestamp,parseWindowRows,resolveHistoryChain}
+export {formatLocalTimestamp}
 export const digest=raw=>createHash('sha256').update(raw).digest('hex')
 export const UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/
 const sameRelPath=(a,b)=>process.platform==='win32'?a.toLowerCase()===b.toLowerCase():a===b

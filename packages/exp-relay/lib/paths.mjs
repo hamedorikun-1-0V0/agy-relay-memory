@@ -102,6 +102,15 @@ export function clip(text, limit) {
   return `${sliceUtf16Safe(flat, 0, limit)}…`;
 }
 
+export function formatLocalTimestamp(value) {
+  if (value == null || value === '') return '';
+  const ms = typeof value === 'number' ? value : Date.parse(String(value).trim());
+  if (!Number.isFinite(ms)) return '';
+  const d = new Date(ms);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 export function ensureDirs() {
   fs.mkdirSync(SESSIONS_DIR, { recursive: true });
 }
