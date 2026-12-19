@@ -38,6 +38,7 @@ Run doctor and --dry-run first so I can review the plan before applying changes,
    - **3.5s Fail-Open + 零私有钩子依赖**：钩子薄壳超时或报错自动放行，永不卡死工具；`PreToolUse` 99% 常规调用走零 SQLite 快路径；新窗口首轮注入一次单行 `<relay_session conversation_id="..." />`，无需额外上下文脚本。
 2. **确定性跨会话召回（`chat_history`）**
    - **为什么不用向量库**：采用单份本地 SQLite（`history-linked-v7.db`），结合 `unicode61` 英文词边界（防短词误命中长词子串）+ CJK 2-gram + 长标识符 `trigram` 回退 + 多路 `queries` RRF 融合 + 四栏加权 BM25 + 256 层血缘折叠。
+   - **可选决策模型精排（Opt-In，默认关闭）**：默认 100% 纯本地运行、零网络请求；进阶用户可按需在 `chat-history-mcp/.state/decision-config.json`（或环境变量 `AGY_HISTORY_DECISION_*`）接入 `/v1/decisions` 协议端点（如 OpenRouter `liquid/d1.3-ultra`、`perplexity/pplx-decider-v1.3:free` 或本地兼容网关），对 FTS5 召回的 Top-15 候选做单次同窗概率精排与多专名覆盖保护（实测跨会话 `MRR` 从 `0.649` 升至 `0.864`，单次约 `500–600 ms`、每千次约 `$0.44`；离线或报错时 100% 自动回退本地 5ms FTS5）。
    - **实体反查与无标题多轮召回**：支持按 Windows/POSIX 文件路径、文件名、URL、命令反查历史会话（`search_entity`），自动纳入无标题多轮真人对话并继续过滤单轮子代理噪音。
    - **统一防篡改坐标协议**：`exp_relay/history` 与 `chat_history.read` 共用 `sid#step/field@sha256_20+offset` 内容哈希坐标，旧步骤被覆盖编辑后明确报 `REPLACED`；支持 `context: "users"` 跨窗查改口与 `field: "artifact"` 双验读取宿主转存的大输出文件。
 
@@ -109,10 +110,27 @@ agy-relay-memory/
 
 ---
 
+## 可选：接入决策模型精排（Opt-In Decision Reranking）
+
+默认安装下 `chat_history.search` **不会发起任何网络请求**。如果你希望在口语化模糊回忆场景下进一步提升前排排序精度，可在安装目录 `~/.gemini/config/agy-relay-memory/chat-history-mcp/.state/decision-config.json` 创建配置（`install.mjs upgrade` 升级时会自动保留 `.state/` 目录）：
+
+```json
+{
+  "enabled": true,
+  "endpoint": "https://openrouter.ai/api/v1/decisions",
+  "apiKey": "sk-or-v1-...",
+  "model": "liquid/d1.3-ultra"
+}
+```
+
+（亦支持环境变量 `AGY_HISTORY_DECISION_URL`、`AGY_HISTORY_DECISION_API_KEY`、`AGY_HISTORY_DECISION_MODEL`、`AGY_HISTORY_DECISION_ENABLED=off`，或对接本机 `127.0.0.1` 兼容网关；单次搜索传 `rerank: false` 可跳过精排。注：部分上游模型如 `google/gemini-decision-2`、`typesafe/jev-1.16` 在香港等地区出口受 `HTTP 403` 地域限制，`liquid/d1.3-ultra`、`nace-ai/drex-max-v2` 与免费的 `perplexity/pplx-decider-v1.3:free` 实测无此限制。）
+
+---
+
 ## 隐私、兼容性与语言说明
 
 完整说明见 [COMPATIBILITY.md](./COMPATIBILITY.md)：
-- **100% 本地运行**：无外部网络请求、无遥测、零第三方 npm 依赖。
+- **默认 100% 本地运行**：未显式配置可选决策端点时无任何外部网络请求、无遥测、零第三方 npm 依赖（配置后遇离线或超时亦自动回退本地 FTS5）。
 - **非破坏式增量修改**：`mcp_config.json` 与 `hooks.json` 严格解析后仅做键级合并（原文件有语法错误时拒绝覆盖）；提示词包裹在围栏内，不改写用户原有规则或人设；每次写入前自动备份原件。
 - **跨平台与无配额账号适配**：支持 Windows（含 `Program Files` 及用户名带空格路径的 `cmd /c` 安全转义）、macOS 与 Linux；未开启 CDP 远程调试时自动跳过前台跳页并动态调整提示措辞；默认 `quotaGuardMode: "auto"` 对无配额字段的账号自动放行。
 - **关于 `--lang=en`**：`--lang=en` 切换注入的系统提示词与默认 Agent 描述为英文；内部生成的交接档案与 MCP 工具描述目前默认使用中文（主流模型可直接读懂执行）。

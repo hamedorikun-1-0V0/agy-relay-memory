@@ -2,6 +2,7 @@
 // Pure Node.js v24+ stdio JSON-RPC 2.0 server (zero npm dependencies)
 import {
   toolSearch,
+  toolSearchAsync,
   toolSearchEntity,
   toolList,
   toolOutline,
@@ -15,7 +16,7 @@ export const TOOLS = [
     name: 'search',
     description:
       '跨会话查原话、标题与实体，细查发言用 view=steps。把结果 ref 原样传给 read。查工具返回需 session_id，加 scope=session 或 chain。' +
-      '默认按会话聚合并折叠 fork/relay 血缘链，相关性优先打分（标题 > 用户原话 > 实体 > 模型回复）并区分中英文词边界（避免短词误匹配长词子串）。' +
+      '默认按会话聚合并折叠 fork/relay 血缘链，相关性优先打分（标题 > 用户原话 > 实体 > 模型回复）并区分中英文词边界；配置可选决策模型端点后自动对前排候选做语义精排（未配置或离线时保持纯本地排序）。' +
       '模糊回忆或中英混用场景强烈建议传 queries 数组一次做多词 RRF 融合（如 ["认证刷新","OAuth","token refresh"]）。',
     inputSchema: {
       type: 'object',
@@ -75,6 +76,11 @@ export const TOOLS = [
         collapse_lineage: {
           type: 'boolean',
           description: '是否按 fork / exp_relay 血缘链折叠重复窗口（默认 true）。',
+        },
+        rerank: {
+          type: 'boolean',
+          description:
+            '可选：已配置可选决策模型端点（默认 liquid/d1.3-ultra）时，在全局相关性会话搜索下默认对 FTS5 Top-15 候选启用精排（未配置或离线时保持纯本地 5ms FTS5 排序）；传 false 强制仅跑本地词法排序。',
         },
         limit: {
           type: 'integer',
@@ -170,7 +176,7 @@ export const TOOLS = [
 export async function handleToolCall(name, args = {}) {
   let text = '';
   if (name === 'search') {
-    text = toolSearch(args);
+    text = await toolSearchAsync(args);
   } else if (name === 'search_entity') {
     text = toolSearchEntity(args);
   } else if (name === 'list') {
@@ -187,7 +193,7 @@ export async function handleToolCall(name, args = {}) {
 
 const mcpServer = createMcpStdioServer({
   name: 'chat-history-mcp',
-  version: '1.2.0',
+  version: '1.3.0',
   tools: TOOLS,
   handleToolCall,
 });

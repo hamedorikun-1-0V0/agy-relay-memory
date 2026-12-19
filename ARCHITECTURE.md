@@ -30,6 +30,7 @@ Antigravity Desktop (主会话 / 侧栏 / 本地 Language Server)
          └─ server.mjs (共享 lib/mcp-stdio.mjs)
               ├─ index-linked.mjs + lib/entities.mjs (只读日志单遍解析，跨平台路径/URL/CLI 命令提取)
               ├─ search-linked.mjs + lib/query-plan.mjs (多语种 FTS5 + CJK 2-gram + RRF + 血缘折叠)
+              ├─ lib/decision-rerank.mjs (可选 Opt-In /v1/decisions Top-15 精排、专名覆盖保护与游标缓存，默认关闭)
               └─ 仅复用 ../exp-relay/lib/{paths,protobuf,transcript,lineage}.mjs 与 ../exp-relay/history/*.mjs
 ```
 
@@ -110,6 +111,7 @@ Antigravity Desktop (主会话 / 侧栏 / 本地 Language Server)
   - **256 层血缘折叠**：同一条跨多窗任务链（或 fork 分支）默认按根会话折叠成一条结果展示，避免搜索首页被同一任务的 W1–W34 刷屏；深度上限与 `exp-relay` 统一为 256 层。
   - **实体反查（`search_entity`）**：同步提取 Windows 与 POSIX 绝对路径、URL、源码/安装包文件名和可执行命令名，实现跨会话版 `git blame`。
   - **无标题多轮对话召回 + 子代理噪音屏蔽**：Antigravity 中部分真实长对话可能没有生成标题，而工作流/蜂群产生的临时子代理同样无标题。索引器用 `user_turns >= 2` 且非子代理标记（`isSubagent !== true`、无 `parent_conversation_id`）精准区分，把无标题真人多轮长对话纳入索引，同时把单轮自动化子代理继续屏蔽在外。
+  - **为什么可选精排采用“本地 FTS5 Top-15 + 单次决策模型同窗精排”，而非无向量全目录扫描**：在长达数百步的开发会话语料上，每条会话 200 字的短目录卡无法覆盖会话中后段才出现的专名或论文/工具名，全目录分块扫描不仅首轮召回率下降，端到端延迟还会上升至 5 秒以上；而本地双 FTS5 + 实体索引在 5 毫秒内即可完成高召回初筛，再由可选的 `/v1/decisions` 决策模型（如 `liquid/d1.3-ultra`）对 Top-15 高密度 IDF 证据卡做单次 `noul` 概率重排与稀缺专名席位保护（配合游标翻页内存缓存与离线 Fail-Open 回退），既守住了默认零网络的纯本地边界，又能在开启时将模糊口语回溯的前排 `MRR` 从 `0.649` 提升至 `0.864`。
 
 ---
 

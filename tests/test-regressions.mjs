@@ -820,7 +820,131 @@ export async function runRegressions({ relayDir, historyDir, mode = 'full', sand
     }
   }
 
-  console.log('[PASS] regressions: acyclic DAG, history-only isolation, 64-bit protobuf bounds, Linux/macOS tool_cmd, GENERIC output read, multilingual/UTF-16 offsets, Corpus LRU reuse, MCP stdio framing, stale lock recovery, installer mode-switch symmetry');
+  // 11. Opt-In Decision Reranker: Zero-Network Default, Rerank + Scarce-Facet Rescue, Cursor Cache & Fail-Open Fallback
+  {
+    const idxMod = await importMod(historyDir, 'index-linked.mjs');
+    const searchMod = await importMod(historyDir, 'search-linked.mjs');
+    const rerankMod = await importMod(historyDir, 'lib/decision-rerank.mjs');
+
+    const memDb = idxMod.createIndex(':memory:');
+    const writeParsed = idxMod.prepareChunkWriter(memDb);
+    const insSession = memDb.prepare(`
+      INSERT INTO sessions (
+        session_id, title, workspace, step_count, last_modified, last_modified_ms,
+        nesting_depth, fork_parent_id, relay_parent_id, lineage_root_id, first_user_hash,
+        has_transcript, transcript_mtime_ms, transcript_size, user_turns, entities_summary, indexed_at_ms
+      ) VALUES (?, ?, '/workspace/synth', 6, '2026-12-18 12:00:00', ?, 0, '', '', ?, ?, 1, ?, 0, 2, '', ?)
+    `);
+
+    const seedSessions = [
+      { id: '10000000-0000-4000-8000-000000000001', title: 'Alpha Noise 1', text: 'harness benchmark alpha alpha alpha' },
+      { id: '10000000-0000-4000-8000-000000000002', title: 'Alpha Noise 2', text: 'harness benchmark alpha alpha' },
+      { id: '10000000-0000-4000-8000-000000000003', title: 'Alpha Noise 3', text: 'harness benchmark alpha' },
+      { id: '10000000-0000-4000-8000-000000000004', title: 'True Target', text: 'harness migration true_answer_marker' },
+      { id: '10000000-0000-4000-8000-000000000005', title: 'Scarce Beta Target', text: 'rare_beta_component harness integration' },
+    ];
+    for (let i = 0; i < seedSessions.length; i++) {
+      const s = seedSessions[i];
+      const ts = 1766000000000 + i * 1000;
+      const parsed = idxMod.assembleEntries(s.title, [
+        { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-18T12:00:00Z', content: `<USER_REQUEST>\n${s.text}\n</USER_REQUEST>` },
+        { step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-12-18T12:00:05Z', content: `Reply for ${s.text}` },
+      ]);
+      writeParsed({ sessionId: s.id, title: s.title }, parsed);
+      insSession.run(s.id, s.title, ts, s.id, parsed.firstUserHash, ts, ts);
+    }
+
+    try {
+      // (a) Default unconfigured state: zero fetch calls, pure local FTS5
+      rerankMod.clearDecisionRerankCache();
+      const defaultCfg = rerankMod.resolveDecisionRerankConfig();
+      assert.equal(defaultCfg.enabled, false);
+      let unconfiguredFetches = 0;
+      const defaultOut = await searchMod.toolSearchAsync(
+        { query: 'harness', limit: 3 },
+        memDb,
+        { fetchImpl: async () => { unconfiguredFetches += 1; throw new Error('must not call fetch when unconfigured'); } }
+      );
+      assert.equal(unconfiguredFetches, 0, 'Unconfigured decision reranker must never issue network calls');
+      assert.doesNotMatch(defaultOut, /decision=/);
+
+      // (b) Non-loopback URL must never attempt local gateway SQLite key discovery
+      const remoteNoKey = rerankMod.resolveDecisionRerankConfig({
+        endpoint: 'https://openrouter.ai/api/v1/decisions',
+        gatewayDbPath: path.join(sandbox, 'nonexistent-gw.db'),
+      });
+      assert.equal(remoteNoKey.enabled, false);
+      assert.equal(remoteNoKey.reason, 'missing_api_key');
+
+      // (c) Opt-in mock decision API: boosts True Target (#04 -> 0.96), rescues scarce facet (#05 -> 0.42 into Top-3), and caches cursor page 2
+      let mockFetchCalls = 0;
+      const mockFetch = async (_url, init) => {
+        mockFetchCalls += 1;
+        const body = JSON.parse(init.body);
+        const answers = { inject_retrieved_history: { noul: 0.92 } };
+        for (const k of Object.keys(body.questions)) {
+          if (k === 'inject_retrieved_history') continue;
+          const blockRe = new RegExp(`--- \\[${k}\\] ---\\n([\\s\\S]*?)(?=\\n--- \\[c|\\n\\nSearch Request:)`);
+          const card = blockRe.exec(body.state)?.[1] || '';
+          if (card.includes('True Target')) answers[k] = { noul: 0.96 };
+          else if (card.includes('Scarce Beta Target')) answers[k] = { noul: 0.42 };
+          else answers[k] = { noul: 0.75 };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ model: 'liquid/d1.3-ultra', answers }),
+        };
+      };
+
+      const optInCfg = {
+        enabled: true,
+        endpoint: 'https://openrouter.ai/api/v1/decisions',
+        apiKey: 'sk-synth-test',
+        model: 'liquid/d1.3-ultra',
+        fetchImpl: mockFetch,
+      };
+      const page1 = await searchMod.toolSearchAsync(
+        { queries: ['harness alpha', 'rare_beta_component'], limit: 3 },
+        memDb,
+        optInCfg
+      );
+      assert.equal(mockFetchCalls, 1);
+      assert.match(page1, /1\.\s+\[[^\]]+\]\s+10000000-0000-4000-8000-000000000004\s+\|\s+score=[0-9.]+\s+\|\s+decision=0\.960/);
+      assert.match(page1, /10000000-0000-4000-8000-000000000005/, 'Scarce facet target must be rescued into Top-3');
+
+      const cur = /后续 cursor=([0-9]+\.[0-9]+\.[a-f0-9]{24})/.exec(page1)?.[1];
+      assert.ok(cur, 'Expected pagination cursor on page 1');
+      const page2 = await searchMod.toolSearchAsync(
+        { queries: ['harness alpha', 'rare_beta_component'], limit: 3, cursor: cur },
+        memDb,
+        optInCfg
+      );
+      assert.equal(mockFetchCalls, 1, 'Cursor page 2 must reuse in-memory rerank cache without extra HTTP calls');
+      assert.match(page2, /缓存）/);
+
+      // (d) Upstream 503 failure: 100% fail-open fallback to FTS5 without throwing
+      rerankMod.clearDecisionRerankCache();
+      const failOpenOut = await searchMod.toolSearchAsync(
+        { query: 'harness', rerank: true, limit: 3 },
+        memDb,
+        {
+          enabled: true,
+          endpoint: 'https://openrouter.ai/api/v1/decisions',
+          apiKey: 'sk-synth-test',
+          fetchImpl: async () => ({ ok: false, status: 503, json: async () => ({}) }),
+        }
+      );
+      assert.match(failOpenOut, /已自动回退本地 FTS5 词法排序/);
+      assert.match(failOpenOut, /10000000-0000-4000-8000-000000000003/);
+      assert.doesNotMatch(failOpenOut, /decision=/);
+    } finally {
+      rerankMod.clearDecisionRerankCache();
+      memDb.close();
+    }
+  }
+
+  console.log('[PASS] regressions: acyclic DAG, history-only isolation, 64-bit protobuf bounds, Linux/macOS tool_cmd, GENERIC output read, multilingual/UTF-16 offsets, Corpus LRU reuse, MCP stdio framing, stale lock recovery, installer mode-switch symmetry, opt-in decision rerank');
 }
 
 if (import.meta.main) {

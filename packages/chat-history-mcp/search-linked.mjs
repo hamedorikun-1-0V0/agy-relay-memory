@@ -37,6 +37,7 @@ import { cachedDirectoryShortener } from '../exp-relay/history/source.mjs';
 import { readByRef, openRef } from '../exp-relay/history/reader.mjs';
 import { searchChain } from '../exp-relay/history/chain.mjs';
 import { anchor, extraPositions } from '../exp-relay/history/positions.mjs';
+import { rerankSessionItems } from './lib/decision-rerank.mjs';
 
 export { PAGE_BYTES };
 
@@ -442,7 +443,7 @@ function getLineageMembers(db, sessionMeta) {
   return rows;
 }
 
-export function toolSearch(args = {}, db) {
+function prepareSearchContext(args = {}, db) {
   if (args.scope != null && !['global', 'chain', 'session'].includes(args.scope)) throw Error('未知搜索范围');
   const scoped =
     args.scope === 'session' ||
@@ -474,7 +475,13 @@ export function toolSearch(args = {}, db) {
     }
     const base = new Corpus().source(args.session_id).id;
     const c = new Corpus({ base, chainOnly: true });
-    return searchChain(c, { ...args, scope: args.scope ?? (args.window != null || args.window_ref != null ? 'chain' : 'session') });
+    const { rerank: _ignoredRerank, ...chainArgs } = args;
+    return {
+      directText: searchChain(c, {
+        ...chainArgs,
+        scope: args.scope ?? (args.window != null || args.window_ref != null ? 'chain' : 'session'),
+      }),
+    };
   }
   if (args.scope === 'global' && args.session_id) throw Error('global 不能同时指定单个会话');
   db ??= syncedDb();
@@ -658,6 +665,28 @@ export function toolSearch(args = {}, db) {
     items.sort((a, b) => b.score - a.score || b.lastModifiedMs - a.lastModifiedMs || a.sessionId.localeCompare(b.sessionId));
   }
 
+  return {
+    db,
+    items,
+    uniqQueries,
+    coverage,
+    detail,
+    role,
+    sort,
+    match,
+    workspace,
+    sessionId,
+    view,
+    limit,
+    req,
+    pageKey,
+    notes,
+    short,
+  };
+}
+
+function renderSearchOutput(ctx) {
+  const { db, items, coverage, detail, role, view, limit, req, pageKey, notes, short } = ctx;
   if (view === 'steps') return showSteps(db, items, role, limit, req, pageKey, notes, short);
   const paging = page(items, req, limit, pageKey, (x) => [x.sessionId, x.lastModifiedMs, [...x.hits.keys()], x.foldedIds]);
   const { shown } = paging;
@@ -684,8 +713,10 @@ export function toolSearch(args = {}, db) {
         ? ` | 血缘折叠 ${it.foldedCount} 个窗口 (含 ${it.foldedIds.map((x) => x.slice(0, 8)).join(',')})`
         : '';
     const chunkTag = it.hits.size > 1 ? ' (另 ' + (it.hits.size - 1) + ' 个片段)' : '';
+    const baseScore = (it.ftsScore ?? it.score).toFixed(2);
+    const decTag = typeof it.decisionScore === 'number' ? ` | decision=${it.decisionScore.toFixed(3)}` : '';
     lines.push(
-      `\n${req.start + i + 1}. [${r.last_modified}] ${it.sessionId} | score=${it.score.toFixed(2)} | steps ${r.step_from}..${
+      `\n${req.start + i + 1}. [${r.last_modified}] ${it.sessionId} | score=${baseScore}${decTag} | steps ${r.step_from}..${
         r.step_to
       }/${r.step_count}${chunkTag} | ws=${ws}`
     );
@@ -719,6 +750,7 @@ export function toolSearch(args = {}, db) {
     const top = steps[0];
     const desc = top ? ' ' + readHint(top, short) : entity ? ' ' + entity : ' [标题或分词，按会话查 outline]';
     const group = it.foldedCount > 1 ? '（折叠 ' + it.foldedCount + ' 窗）' : '';
+    const briefDec = typeof it.decisionScore === 'number' ? ` [dec=${it.decisionScore.toFixed(2)}]` : '';
     const brief =
       req.start +
       i +
@@ -727,6 +759,7 @@ export function toolSearch(args = {}, db) {
       r.last_modified.slice(0, 10) +
       '] ' +
       it.sessionId +
+      briefDec +
       desc +
       ' ' +
       shortText(title, 69) +
@@ -738,6 +771,65 @@ export function toolSearch(args = {}, db) {
     notes.push('原样复制 ref 给 read。context=users 查前后原话，跨窗指定 chain_end。context=window 看前 2 后 6 步。');
   }
   return formatPage(paging, titleLine, notes, cards);
+}
+
+// Synchronous pure-local FTS5 entrypoint (100% backward-compatible for offline harnesses & deterministic scripts)
+export function toolSearch(args = {}, db) {
+  const ctx = prepareSearchContext(args, db);
+  if (ctx.directText !== undefined) return ctx.directText;
+  return renderSearchOutput(ctx);
+}
+
+// Async MCP entrypoint with optional opt-in /v1/decisions model reranking (default model: liquid/d1.3-ultra, fail-open to FTS5)
+export async function toolSearchAsync(args = {}, db, rerankOverrides = {}) {
+  const ctx = prepareSearchContext(args, db);
+  if (ctx.directText !== undefined) return ctx.directText;
+
+  const explicitRerank = typeof args.rerank === 'boolean' ? args.rerank : null;
+  const eligibleForAutoRerank =
+    !ctx.sessionId &&
+    ctx.view === 'sessions' &&
+    ctx.sort === 'relevance' &&
+    ctx.match === 'smart' &&
+    ctx.items.length >= 2;
+  const shouldRerank =
+    explicitRerank === true
+      ? ctx.sort === 'relevance' && ctx.items.length >= 2
+      : explicitRerank === false
+      ? false
+      : eligibleForAutoRerank;
+
+  if (shouldRerank) {
+    const rerankPageKey = [...ctx.pageKey, 'rerank'];
+    const rr = await rerankSessionItems({
+      db: ctx.db,
+      items: ctx.items,
+      uniqQueries: ctx.uniqQueries,
+      coverage: ctx.coverage,
+      role: ctx.role,
+      workspace: ctx.workspace,
+      limit: ctx.limit,
+      pageKey: rerankPageKey,
+      reqNow: ctx.req.now,
+      hasCursor: Boolean(ctx.req.sig),
+      configOverrides: rerankOverrides,
+    });
+    if (rr.applied) {
+      ctx.items = rr.items;
+      ctx.pageKey = rerankPageKey;
+      const cacheTag = rr.fromCache ? '缓存' : `${rr.elapsedMs}ms`;
+      ctx.notes.push(
+        `决策精排已启用（${rr.model}，前 ${rr.poolCount} 组，gate=${rr.gateScore.toFixed(3)}，${cacheTag}）`
+      );
+      if (rr.gateScore < 0.28 && rr.topDecisionScore < 0.28) {
+        ctx.notes.push('候选与查询的语义匹配度整体偏低，若未找到目标可换具体专名或改用 search_entity。');
+      }
+    } else if (explicitRerank === true) {
+      ctx.notes.push(`决策精排未生效（${rr.reason}），已自动回退本地 FTS5 词法排序。`);
+    }
+  }
+
+  return renderSearchOutput(ctx);
 }
 
 export function toolSearchEntity(args = {}, db = syncedDb()) {
