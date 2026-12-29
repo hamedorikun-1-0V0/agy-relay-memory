@@ -22,9 +22,9 @@ Antigravity Desktop (主会话 / 侧栏 / 本地 Language Server)
    │          ├─ lib/{state-reader,state-store,handoff,rpc,telemetry}.mjs (core.mjs 稳定门面)
    │          └─ submit.mjs ──► spawn detached relay-worker.mjs
    │                               ├─ 读取原窗模型/工作区/Agent/标签
-   │                               ├─ 生成双文件 handoff-to-wN.md + handoff-to-wN.notes.md
+   │                               ├─ 生成 handoff-to-wN.md、.users.md 和 .notes.md，三份各自分页
    │                               ├─ StartCascade ──► 落盘 pendingRelayId ──► SendUserCascadeMessage
-   │                               └─ (可选) 通过 CDP DevToolsActivePort SPA 跳转前台标签
+   │                               └─ (可选) 通过 CDP DevToolsActivePort SPA 跳转前台标签（Windows 渲染进程 >=1400MB 时借换窗改用 location.replace 回收内存）
    │
    └── MCP Server 2: chat_history（full 与 history-only 模式均有，纯只读模块闭包）
          └─ server.mjs (共享 lib/mcp-stdio.mjs)
@@ -46,15 +46,17 @@ Antigravity Desktop (主会话 / 侧栏 / 本地 Language Server)
 
 ---
 
-## 3. 为什么采用“双文件权威隔离”与僵尸任务自动折叠？
+## 3. 如何保留发言、附件与交接笔记
 
-* **位置**：`packages/exp-relay/lib/handoff.mjs`（经 `core.mjs` 导出 `prepareRelayDocuments`）、`packages/exp-relay/history/notes.mjs`
-* **双文件拆分**：
-  - `handoff-to-wN.md`（**客观原始记录**）：只放不可篡改的客观事实——最近多轮用户与助手原话滑窗、更早用户原话时间线、文件读写工作集、图片路径索引、上一窗最近工具动作、以及被拦截写入的原始入参草稿目录。
-  - `handoff-to-wN.notes.md`（**前任主观笔记**）：放前任模型通过 `state_append` / `new_context(state)` 提交的进度说明、候选提案、下一步建议与磁盘实时行号锚点片段。
+入口是 `packages/exp-relay/lib/handoff.mjs` 的 `prepareRelayDocuments`。`lib/handoff-records.mjs` 排列对话与时间线，`history/notes.mjs` 生成进度笔记。
+每次接力会发布三份材料。读取时以卡片上的文件列表为准，旧版单文件和双文件交接仍保留。
+  - `handoff-to-wN.users.md` 沿当前接力链列出有效真人输入，保留消息正文里的空白和重复发言。附件按上传次序绑定到步号，只传路径与描述，正文为空的上传也单列。保留版本引用及已登记的改口。相邻窗口可能没有新输入，因此时间线可回到更早的请求。程序种子、工具通知和 `/compact` 控制消息不作为用户指令。旧分支另用 `history` 核对。
+  - `handoff-to-wN.md` 包含上一窗口的可见用户与助手发言，含进度文字和跨窗关联的原始选项。`recentDialogueTurns` 只调节向更早窗口补入的问答范围。文件工作集、图片索引、近期工具预览、原件引用和被拦截的操作草稿仍在这里。工具输出全文可按版本引用回读。
+  - `handoff-to-wN.notes.md` 保存前任登记的状态、提案和证据。按最后一条用户请求核对上下文，避免把前任提案当作当前指令。同一 `task_id` 下的 `confirmed_decisions`、`dead_ends` 与 `open_questions`（未解疑问/反常线索，不自动转为待办）以原生 JSON 字符串数组落盘并跨窗按归一化文本增量去重合并（兼容旧单字符串记录，每条元素独立绑定 `#W2:18` 版本出处与局部 `decision_revoke` 变更提示）；单任务累积条目超过 12 条时由纯代码直接展开最近 10 条并把早期条目折叠为带 `state_ref` 的单行入口，无需在 `400k+` 临近换窗的压哨回合调用模型重写旧笔记。
+
 * **为什么拆分**：如果把前任模型的脑暴和待办混在客观对话记录里，新窗口很容易把“前任随口提过但用户没同意的方案”误当成“用户已下达的命令”。拆开后，交接卡片明确规定“客观记录优先、前任笔记仅供核对、候选未授权”，并在前任更新任务时，如果省略了旧的 `open_proposals` 或 `next_step`，系统**只保留历史定位入口 `state_ref`，不把旧计划重新抬到当前待办里**。
 * **为什么做陈旧 `in_progress` 自动折叠**：在跨十几甚至三十多个窗口的长任务链里，模型经常开一个新的 `task_id` 结案，却忘了关掉十几个窗口前的旧 `in_progress` 任务。如果不处理，僵尸任务每次换窗都会原样铺开、吃掉三分之一笔记篇幅并误导新窗注意力。`notes.mjs` 对**距当前窗超过 3 窗未更新且非本窗**的未关闭任务，只要链中存在更新的非自动状态记录，就自动折叠为单行目录（保留完整 `state_ref`，需要时仍可用 `state_read` 展开）；若全链没有更新记录则完整保留，防止误伤长期挂起的单线任务。
-* **为什么做自动分页（40 KB / 720 行）**：Antigravity 的文件读取工具单次上限为 800 行 / 46,080 字节。分页预算卡在 720 行 / 40,000 字节以下，确保绝大多数交接档 1 次读取就能拿全，超长时按行边界无损拆成 `.part-2.md` 并在交接卡片中列明所有续页路径。
+* **续页与版本。** 默认每页最多 40,000 字节及 720 行。超长行按 Unicode 码点切分，按次序直接拼接即可恢复全文。预览只用于导航。所有页面准备好后才生成交接卡片。失败时回滚此次写入，原始轨迹始终只读。完整度取决于源日志，短日志、解析异常和空号会在材料中标明。`requestTrailLimit` 仍用于旧式单文件接口。
 
 ---
 
@@ -109,7 +111,8 @@ Antigravity Desktop (主会话 / 侧栏 / 本地 Language Server)
   - **混合分词**：`unicode61` 负责精确英文词边界（避免搜 `ipa` 误命中 `Participant`），CJK 2-gram 负责中文检索，长标识符自动回退 `trigram` 子串匹配。
   - **多路 RRF + 四栏加权 BM25**：`search` 支持一次传 2～5 个中英近义词（`queries`）在服务端做 RRF 融合去重；标题（6.0）> 用户原话（3.0）> 实体（2.0）> 助手回复（1.0）。
   - **256 层血缘折叠**：同一条跨多窗任务链（或 fork 分支）默认按根会话折叠成一条结果展示，避免搜索首页被同一任务的 W1–W34 刷屏；深度上限与 `exp-relay` 统一为 256 层。
-  - **实体反查（`search_entity`）**：同步提取 Windows 与 POSIX 绝对路径、URL、源码/安装包文件名和可执行命令名，实现跨会话版 `git blame`。
+  - **实体反查（`search_entity`）与跨独立会话演进路标**：同步提取 Windows 与 POSIX 绝对路径、URL、源码/安装包文件名和可执行命令名，实现跨会话版 `git blame`。渲染搜索卡片时，利用现有 `entity_refs` 与 `sessions` 索引做毫秒级关联检查：若某条旧会话触碰过的高区分度项目文件（`2 <= family_df <= 8`，自动过滤 `README.md` / `package.json` 等公共文件）在更晚的独立会话家族中又有后续记录或改口，自动在卡片下附一行客观坐标提醒核对新旧取舍。
+  - **存活日志防误删与外部冷归档兼容**：当外部会话归档工具（如 `conversations_archive/.last-catalog-index.json` 或 `*cold-catalog.json`）将旧会话移出 `conversation_summaries.db`、但 `brain/<uuid>` 原始日志仍保留在磁盘时，增量同步会保留已有全文索引并结合 `exp-relay` 会话元数据跨冷热目录还原完整接力血缘。
   - **无标题多轮对话召回 + 子代理噪音屏蔽**：Antigravity 中部分真实长对话可能没有生成标题，而工作流/蜂群产生的临时子代理同样无标题。索引器用 `user_turns >= 2` 且非子代理标记（`isSubagent !== true`、无 `parent_conversation_id`）精准区分，把无标题真人多轮长对话纳入索引，同时把单轮自动化子代理继续屏蔽在外。
   - **为什么可选精排采用“本地 FTS5 Top-15 + 单次决策模型同窗精排”，而非无向量全目录扫描**：在长达数百步的开发会话语料上，每条会话 200 字的短目录卡无法覆盖会话中后段才出现的专名或论文/工具名，全目录分块扫描不仅首轮召回率下降，端到端延迟还会上升至 5 秒以上；而本地双 FTS5 + 实体索引在 5 毫秒内即可完成高召回初筛，再由可选的 `/v1/decisions` 决策模型（如 `liquid/d1.3-ultra`）对 Top-15 高密度 IDF 证据卡做单次 `noul` 概率重排与稀缺专名席位保护（配合游标翻页内存缓存与离线 Fail-Open 回退），既守住了默认零网络的纯本地边界，又能在开启时将模糊口语回溯的前排 `MRR` 从 `0.649` 提升至 `0.864`。
 
@@ -120,7 +123,7 @@ Antigravity Desktop (主会话 / 侧栏 / 本地 Language Server)
 * **位置**：`packages/exp-relay/history/source.mjs`、`records.mjs`、`reader.mjs`、`users.mjs`、`attachment.mjs`
 * **做法**：`exp_relay/history`（查当前任务链）与 `chat_history.read`（跨全库查历史）共用同一套只读 `history/` 引擎。每一条搜索结果和引用都会签发带内容哈希的坐标 `sid#step/field@sha256_20+offset`。
 * **解决什么问题**：
-  1. **防历史回退张冠李戴**：用户在对话里编辑旧消息并重跑后，同一个 `step_index` 会被新内容覆盖。旧坐标再读时会因哈希不匹配明确报 `REPLACED`（并指明原行号），绝不静默返回覆盖后的新内容。
+  1. **防历史回退张冠李戴与重度工具循环截断**：用户在对话里编辑旧消息并重跑后，同一个 `step_index` 会被新内容覆盖。旧坐标再读时会因哈希不匹配明确报 `REPLACED`（并指明原行号），绝不静默返回覆盖后的新内容；按 `last=N` 回读最近轮次时基于真实用户发言步定界而非固定截断末尾 100 条日志行，防止单轮数十步工具调用吞掉早期真人对话，并支持 `exp_relay.history(action="windows")` 免解析整份大日志快速浏览长链各窗轮数与首末真人 `ref`。
   2. **跨窗核对改口**：传 `context: "users"`（可配 `chain_end` 指向最新窗口）可沿着换窗链查看该条原话前后的所有真人发言，快速核查用户后来有没有推翻或缩小先前的决定。
   3. **外部大输出安全校验**：宿主把超长工具输出转存到 `steps/<N>/output.txt` 时，`attachment.mjs`（传 `field: "artifact"` 读取）不仅校验文件真实路径位于当前会话 `brain` 目录内（防越界与符号链接穿越），还会核对截断预览的首尾片段和总字节数，确认磁盘文件未被改动才返回全文。
   4. **精确到单条入参字段**：同一步并行调用多个工具时，可精确指向 `input.2.CommandLine` 这样的独立字符串参数。

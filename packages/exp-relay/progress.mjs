@@ -14,6 +14,7 @@ import {
 } from './lib/paths.mjs'
 import {
   parseWindowRows,
+  originalRequestBody,
   loadCanonicalSteps,
 } from './lib/transcript.mjs'
 import {readStateEntries} from './lib/state-reader.mjs'
@@ -65,13 +66,21 @@ export function alreadyMoving(id){
 function frontier(id){
   const rows=parseWindowRows(id,loadSessionMeta(id).window,{includeTaskResults:true})
   const sum=createHash('sha256')
+  const requests=createHash('sha256')
   let last=-1
   for(const r of rows){
     if(!r.isHuman&&(r.role!=='tool'||r.isSelfReferential))continue
     sum.update(JSON.stringify([r.step,r.role,r.tool,r.argsRaw,r.isError,r.text]))
+    if(r.isHuman)requests.update(JSON.stringify([r.step,originalRequestBody(r.rawContent)??r.text,r.media??[]]))
     last=r.step
   }
-  return {last,digest:sum.digest('hex')}
+  return {last,digest:sum.digest('hex'),requestDigest:requests.digest('hex')}
+}
+// Receipts saved before this field was added still use the original digest.
+// New receipts also notice attachment-only edits and literal whitespace changes.
+function moved(saved,current){
+  return saved?.digest!==current.digest ||
+    (saved.requestDigest!=null && saved.requestDigest!==current.requestDigest)
 }
 function latest(id){
   const rows=readStateEntries(id,false)
@@ -90,7 +99,7 @@ export function requireSaved(id,ref,{legacy=false}={}){
   if(!entry||entry.stateRef!==ref||r&&r.stateRef!==ref)
     throw Error('这份笔记不是本窗最新有效记录，或原行已变化。请核对 state_read。')
   const now=frontier(id)
-  if(r?now.digest!==r.frontier?.digest:now.last>entry.through)
+  if(r?moved(r.frontier,now):now.last>entry.through)
     throw Error('登记后出现新的发言、工具结果或历史改写，请按最新进展补记。')
   return entry
 }
@@ -117,7 +126,7 @@ export function saveTracked(id,input,write,{reuse=false}={}){
       if(!saved||saved.ts!==written.ts||saved.seq!==written.seq||saved.task_id!==written.task_id||
         saved.text!==written.text||!saved.stateRef)throw Error('本次状态写入后未能读回，未申请换窗。')
       const after=frontier(id)
-      if(initial.digest!==after.digest||after.last>saved.through)throw Error('写入时轨迹有更新，原记录保留。请按最新结果重新登记。')
+      if(moved(initial,after)||after.last>saved.through)throw Error('写入时轨迹有更新，原记录保留。请按最新结果重新登记。')
       status(id,{phase:'saved',key,stateRef:saved.stateRef,frontier:after})
       return {...written,stateRef:saved.stateRef}
     }catch(err){
@@ -157,7 +166,7 @@ export function hasPostSaveActivity(id){
   const r=receipt(id)
   const latestManual=entries.findLast(x=>x.kind!=='auto')
   if(r?.phase==='saved'&&r.frontier?.digest&&(!latestManual||r.stateRef===latestManual.stateRef)){
-    return frontier(id).digest!==r.frontier.digest
+    return moved(r.frontier,frontier(id))
   }
   const lastEntry=entries.at(-1)
   if(lastEntry&&Number.isInteger(lastEntry.through)&&lastEntry.through>=0){

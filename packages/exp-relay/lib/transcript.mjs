@@ -38,6 +38,26 @@ export function extractCleanUserText(rawContent) {
   return { text: body, isHuman, isUser: isHuman, isHandoffSeed };
 }
 
+// The normalized text used for search has trimmed edges. Handoff pages
+// keep the body between the host's delimiters, including blank lines.
+export function originalRequestBody(rawContent) {
+  return USER_REQ_RE.exec(String(rawContent ?? ''))?.[1];
+}
+
+// Attachment descriptors are evidence. Do not open paths or embed inline payloads.
+export function mediaLines(media, source) {
+  if (!Array.isArray(media)) return [];
+  return media.map((m, i) => {
+    const uri = typeof m === 'string' ? m : m?.uri ?? m?.path ?? '';
+    const entry = {
+      mime: m?.mime_type ?? m?.mimeType ?? '',
+      name: m?.name ?? m?.file_name ?? '',
+      uri: /^data:/i.test(uri) ? '[内嵌附件见原始日志]' : uri,
+    };
+    return '附件 ' + source + ' [' + (i + 1) + '/' + media.length + '] ' + JSON.stringify(entry);
+  });
+}
+
 export function getTranscriptPaths(sessionId) {
   const dir = path.join(BRAIN_DIR, sessionId, '.system_generated', 'logs');
   return {
@@ -568,7 +588,9 @@ export function parseWindowRows(convId, windowNum, { includeTaskResults = false,
     if (step.type === 'USER_INPUT') {
       pendingCalls.length = 0;
       const parsed = extractCleanUserText(step.content);
-      if (!parsed.text) continue;
+      // An attachment-only message is a real turn, including when the
+      // user sent text and the corresponding screenshot in separate steps.
+      if (!parsed.text && !parsed.isHuman) continue;
       rows.push({
         window: windowNum,
         convId,
@@ -578,6 +600,7 @@ export function parseWindowRows(convId, windowNum, { includeTaskResults = false,
         isHandoffSeed: parsed.isHandoffSeed,
         createdAt: stepCreatedAt,
         rawContent: String(step.content || ''),
+        media: Array.isArray(step.media) ? step.media : [],
         text: parsed.text,
       });
       continue;
@@ -605,6 +628,7 @@ export function parseWindowRows(convId, windowNum, { includeTaskResults = false,
           isRelayFarewell,
           createdAt: stepCreatedAt,
           text: respText,
+          visibleContent: String(step.content ?? ''),
         });
       }
       for (const tc of tcs) {

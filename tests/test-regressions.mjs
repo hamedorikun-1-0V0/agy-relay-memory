@@ -253,6 +253,69 @@ export async function runRegressions({ relayDir, historyDir, mode = 'full', sand
     assert.match(readWithTools, /BUILD_HEADER_OK/);
     assert.match(readWithTools, /CARGO_NEXTEST_ALL_GREEN_TAIL/);
     assert.doesNotMatch(readWithTools, /<truncated /);
+
+    // Cold-tier catalog integration & surviving brain transcript anti-deletion guard
+    const SID_COLD_W1 = 'aaaaaaaa-1111-4111-8111-111111111111';
+    const SID_COLD_SUB = 'bbbbbbbb-2222-4222-8222-222222222222';
+    for (const [cid, reqText] of [
+      [SID_COLD_W1, '拆解 Favilla 上下文压缩与 selectOptimalPrefixCut 前缀缓存公式'],
+      [SID_COLD_SUB, 'subagent internal worker noise should never enter main index'],
+    ]) {
+      const cLogs = path.join(agyHome, 'brain', cid, '.system_generated', 'logs');
+      fs.mkdirSync(cLogs, { recursive: true });
+      fs.writeFileSync(
+        path.join(cLogs, 'transcript.jsonl'),
+        [
+          JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: '2026-11-16T03:15:00Z', content: `<USER_REQUEST>\n${reqText}\n</USER_REQUEST>` }),
+          JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-11-16T03:16:00Z', content: `已完成 ${reqText} 分析` }),
+        ].join('\n') + '\n',
+        'utf8'
+      );
+    }
+    const archDir = path.join(agyHome, 'conversations_archive');
+    fs.mkdirSync(archDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(archDir, 'tier-cold-catalog.json'),
+      JSON.stringify({
+        schema: 1,
+        updatedAt: '2026-12-23T00:00:00Z',
+        entries: {
+          [SID_COLD_W1]: {
+            id: SID_COLD_W1,
+            isSubagent: false,
+            nestingDepth: 0,
+            title: 'Favilla Terminal AI Agent',
+            stepCount: 2,
+            updatedMs: Date.parse('2026-11-16T03:16:00Z'),
+            lastModifiedTime: '2026-11-16 03:16:00+00:00',
+            workspaceUris: JSON.stringify(['file:///workspace/favilla']),
+            relayedToId: SID_XPLAT,
+          },
+          [SID_COLD_SUB]: {
+            id: SID_COLD_SUB,
+            isSubagent: true,
+            nestingDepth: 1,
+            title: '',
+            stepCount: 2,
+            updatedMs: Date.parse('2026-11-16T03:16:00Z'),
+          },
+        },
+      }),
+      'utf8'
+    );
+    idxMod.syncIndex({ force: true });
+    const coldHit = searchMod.toolSearch({ query: 'selectOptimalPrefixCut' });
+    assert.match(coldHit, new RegExp(SID_COLD_W1), 'Cold-tiered main conversation must remain searchable');
+    const subNoiseHit = searchMod.toolSearch({ query: 'subagent internal worker noise' });
+    assert.doesNotMatch(subNoiseHit, new RegExp(SID_COLD_SUB), 'Cold-tiered subagent must remain excluded');
+    const coldOutline = searchMod.toolOutline({ session_id: SID_COLD_W1 });
+    assert.match(coldOutline, /Favilla Terminal AI Agent/);
+
+    // Even if a session disappears from both summary DB and catalogs while brain transcript still exists, do not delete it
+    fs.unlinkSync(path.join(archDir, 'tier-cold-catalog.json'));
+    idxMod.syncIndex({ force: true });
+    const survivingHit = searchMod.toolSearch({ query: 'selectOptimalPrefixCut' });
+    assert.match(survivingHit, new RegExp(SID_COLD_W1), 'Surviving brain transcript must prevent accidental index deletion');
   }
 
   // 4. Corpus Branch-Neutral LRU Cache Hit & Missing Attachment Domain Error
@@ -691,8 +754,12 @@ export async function runRegressions({ relayDir, historyDir, mode = 'full', sand
     assert.ok(docs.handoffText.includes(`### 👤 用户（\`#W1:4\` · ${f4}）`), 'Dialogue window must render ADDITIONAL_METADATA fallback timestamp');
     assert.ok(docs.handoffText.includes(`### 👤 用户（\`#W1:6\`）`), 'Timeless turn must degrade cleanly without empty separator');
     assert.ok(!docs.handoffText.includes('`#W1:6` · '), 'Timeless turn must not emit dangling separator');
-    assert.ok(docs.handoffText.includes(`- \`#W1:2\` [${f2}] Earlier trail message beta`), 'Earlier trail must include local timestamp');
+    assert.ok(docs.handoffText.includes(`\`#W1:2\` · ${f2}`) && docs.handoffText.includes('Earlier trail message beta'), 'Earlier dialogue keeps the complete message and local time');
+    assert.ok(docs.usersText.includes(`#W1:2 ${f2} ref=`) && docs.usersText.includes('Earlier trail message beta'), 'User chronology must include the same timestamp and message');
     assert.ok(docs.handoffText.includes(`\`#W1:0\` · ${f0}`), 'Origin section must include local timestamp');
+
+    const legacyHandoff = core.assembleHandoff(TS_CONV, {config:{ ...core.loadConfig(), recentDialogueTurns:3 }});
+    assert.ok(legacyHandoff.includes(`- \`#W1:2\` [${f2}] Earlier trail message beta`), 'Legacy single-document trail still includes time');
 
     const chainMod = await importMod(relayDir, path.join('history', 'chain.mjs'));
     const histSearch = chainMod.history(TS_CONV, { action: 'search', query: 'gamma' });
@@ -944,7 +1011,82 @@ export async function runRegressions({ relayDir, historyDir, mode = 'full', sand
     }
   }
 
-  console.log('[PASS] regressions: acyclic DAG, history-only isolation, 64-bit protobuf bounds, Linux/macOS tool_cmd, GENERIC output read, multilingual/UTF-16 offsets, Corpus LRU reuse, MCP stdio framing, stale lock recovery, installer mode-switch symmetry, opt-in decision rerank');
+  // 13. toolRead(last=N) preserves early human turns across >100 tool steps & exp_relay history(action="windows")
+  {
+    const idxMod = await importMod(historyDir, 'index-linked.mjs');
+    const searchMod = await importMod(historyDir, 'search-linked.mjs');
+    const memDb = idxMod.createIndex(':memory:');
+    try {
+      const longTurnSid = '30000000-0000-4000-8000-000000000001';
+      memDb.prepare('INSERT INTO sessions(session_id, title, has_transcript) VALUES (?, ?, 1)').run(longTurnSid, 'Long Tool Turn');
+      const logDir = path.join(process.env.AGY_HOME, 'brain', longTurnSid, '.system_generated', 'logs');
+      fs.mkdirSync(logDir, { recursive: true });
+      const rows = Array.from({ length: 160 }, (_, i) =>
+        i === 0
+          ? { step_index: 0, created_at: '2026-12-20T00:00:00Z', type: 'USER_INPUT', content: '<USER_REQUEST>\nearly-human-turn-0\n</USER_REQUEST>' }
+          : { step_index: i, created_at: '2026-12-20T00:00:01Z', type: 'GENERIC', source: 'TOOL', output: `tool-out-${i}` }
+      );
+      fs.writeFileSync(path.join(logDir, 'transcript.jsonl'), rows.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+      const readLast6 = searchMod.toolRead({ session_id: longTurnSid, last: 6 }, memDb);
+      assert.ok(readLast6.includes('early-human-turn-0'), 'toolRead(last=6) must not drop human turn before 159 tool steps');
+
+      if (mode === 'full') {
+        const relayMcp = await importMod(relayDir, 'relay-mcp.mjs');
+        const winListRes = await relayMcp.handleToolCall('history', { conversation_id: longTurnSid, action: 'windows' });
+        const winListObj = JSON.parse(winListRes.content[0].text);
+        assert.equal(winListObj.total, 1);
+        assert.equal(winListObj.windows[0].session_id, longTurnSid);
+        assert.equal(winListObj.windows[0].log, 'compact');
+        const winDetailRes = await relayMcp.handleToolCall('history', { conversation_id: longTurnSid, action: 'windows', window_ref: 'W1' });
+        const winDetailObj = JSON.parse(winDetailRes.content[0].text);
+        assert.equal(winDetailObj.detail.human_turns, 1);
+        assert.ok(winDetailObj.detail.first_user_ref?.includes('#0/text@'));
+      }
+    } finally {
+      memDb.close();
+    }
+  }
+
+  // 14. Cross-session entity evolution signpost (both modes) & structured array merging / open_questions / CJK chain IDF (full mode)
+  {
+    const idxMod = await importMod(historyDir, 'index-linked.mjs');
+    const searchMod = await importMod(historyDir, 'search-linked.mjs');
+    const memDb = idxMod.createIndex(':memory:');
+    try {
+      const writeParsed = idxMod.prepareChunkWriter(memDb);
+      const ins = memDb.prepare(`
+        INSERT INTO sessions (
+          session_id, title, workspace, step_count, last_modified, last_modified_ms,
+          lineage_root_id, has_transcript, user_turns, entities_summary
+        ) VALUES (?, ?, '/ws/evo', 2, ?, ?, ?, 1, 1, ?)
+      `);
+      const sOld = '41000000-0000-4000-8000-000000000001';
+      const sNew = '41000000-0000-4000-8000-000000000002';
+      for (const [sid, title, dt, ms, body] of [
+        [sOld, 'Old Spec V1', '2026-12-01 09:00:00', 1764579600000, 'legacy_spec_v1_token'],
+        [sNew, 'New Spec V2', '2026-12-25 09:00:00', 1766653200000, 'revised_spec_v2_token'],
+      ]) {
+        const p = idxMod.assembleEntries(title, [
+          { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-01T00:00:00Z', content: `<USER_REQUEST>\n${body}\n</USER_REQUEST>` },
+          {
+            step_index: 1,
+            type: 'PLANNER_RESPONSE',
+            created_at: '2026-12-01T00:00:05Z',
+            content: 'edited core_pipeline.mjs',
+            tool_calls: [{ name: 'edit_file', args: { Path: '/ws/evo/src/core_pipeline.mjs' } }],
+          },
+        ]);
+        writeParsed({ sessionId: sid, title }, p);
+        ins.run(sid, title, dt, ms, sid, p.entitiesSummary);
+      }
+      const resOld = searchMod.toolSearch({ query: 'legacy_spec_v1_token' }, memDb);
+      assert.ok(resOld.includes('↳ 后续关联：同核心文件 core_pipeline.mjs') && resOld.includes('New Spec V2'));
+    } finally {
+      memDb.close();
+    }
+  }
+
+  console.log('[PASS] regressions: acyclic DAG, history-only isolation, 64-bit protobuf bounds, Linux/macOS tool_cmd, GENERIC output read, multilingual/UTF-16 offsets, Corpus LRU reuse, MCP stdio framing, stale lock recovery, installer mode-switch symmetry, opt-in decision rerank, last=N turn preservation & windows directory');
 }
 
 if (import.meta.main) {

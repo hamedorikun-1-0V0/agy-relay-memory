@@ -33,13 +33,14 @@ Run doctor and --dry-run first so I can review the plan before applying changes,
 
 1. **零摘要自动换窗（`exp_relay`）**
    - **双阈值 + 增量预估**：长工具循环 `400k` tokens 触发，纯聊天 `435k` tokens 强制防压缩（赶在 ~448k–512k 原生 Compaction 之前）；同时估算上次计费后新返回的大段工具输出，避免骤增撞线；自动避让未完成的后台异步任务和活跃 Swarm。
-   - **双文件权威隔离**：把客观原始对话滑窗（`handoff-to-wN.md`）和前任主观笔记（`handoff-to-wN.notes.md`）拆开存放；前任未重申的旧提案/旧计划只留定位入口不自动变成本轮指令；超过 3 窗未更新的僵尸 `in_progress` 自动折叠为单行目录防注意力污染。
+   - **交接保留用户原话和上一窗对话。** `handoff-to-wN.users.md` 按顺序保存当前接力链的用户消息、附件位置与改口指向（含纯附件空文本步）。`handoff-to-wN.md` 保留上一窗可见对话、跨窗长回复末尾选项上下文、中英稀有专名跨窗指针和近期工具记录。前任判断单列在 `handoff-to-wN.notes.md`：`confirmed_decisions`、`dead_ends` 与 `open_questions`（未解疑问栏）按原生 JSON 数组跨窗增量去重合并，超长条目由纯代码自动折叠早期 `state_ref` 入口。三份材料独立分页，卡片会列出每一页。
+   - **链内窗口目录与软降级检索**：`exp_relay.history` 支持 `action: "windows"` 免解析大日志秒列全链各窗轮数与首末真人 `ref`，链内 `action: "search"` 支持 CJK 2-gram 与内存级 IDF 两梯队软降级。
    - **事务防双胞胎窗**：用 SQLite `BEGIN IMMEDIATE` 排他锁 + 轨迹前沿 SHA-256 校验防止并发漂移；`StartCascade` 后先落盘 `pendingRelayId` 再发交接消息，超时先验真不盲目重开；`done` 证据强制校验后台任务终态（`task_result`）而非启动步；DenyGate 拦下未执行的写入时自动把原入参导出为惰性草稿（兼容 `write_file` / `edit_file` / `write_to_file` / `replace_file_content` / `multi_replace_file_content`）。
    - **3.5s Fail-Open + 零私有钩子依赖**：钩子薄壳超时或报错自动放行，永不卡死工具；`PreToolUse` 99% 常规调用走零 SQLite 快路径；新窗口首轮注入一次单行 `<relay_session conversation_id="..." />`，无需额外上下文脚本。
 2. **确定性跨会话召回（`chat_history`）**
    - **为什么不用向量库**：采用单份本地 SQLite（`history-linked-v7.db`），结合 `unicode61` 英文词边界（防短词误命中长词子串）+ CJK 2-gram + 长标识符 `trigram` 回退 + 多路 `queries` RRF 融合 + 四栏加权 BM25 + 256 层血缘折叠。
    - **可选决策模型精排（Opt-In，默认关闭）**：默认 100% 纯本地运行、零网络请求；进阶用户可按需在 `chat-history-mcp/.state/decision-config.json`（或环境变量 `AGY_HISTORY_DECISION_*`）接入 `/v1/decisions` 协议端点（如 OpenRouter `liquid/d1.3-ultra`、`perplexity/pplx-decider-v1.3:free` 或本地兼容网关），对 FTS5 召回的 Top-15 候选做单次同窗概率精排与多专名覆盖保护（实测跨会话 `MRR` 从 `0.649` 升至 `0.864`，单次约 `500–600 ms`、每千次约 `$0.44`；离线或报错时 100% 自动回退本地 5ms FTS5）。
-   - **实体反查与无标题多轮召回**：支持按 Windows/POSIX 文件路径、文件名、URL、命令反查历史会话（`search_entity`），自动纳入无标题多轮真人对话并继续过滤单轮子代理噪音。
+   - **实体反查、跨帖演进路标与冷归档防误删**：支持按 Windows/POSIX 文件路径、文件名、URL、命令反查历史会话（`search_entity`）；当命中的早期会话与更晚的独立会话操作过同一高区分度核心项目文件时，自动在结果卡片下附带客观后续关联路标；当外部归档工具（如 Prism 或 `conversations_archive/*cold-catalog.json`）移出非活跃会话摘要但 `brain/<uuid>` 原始日志仍在磁盘上时，自动保护全文索引不被误删并跨冷热目录缝合接力血缘。
    - **统一防篡改坐标协议**：`exp_relay/history` 与 `chat_history.read` 共用 `sid#step/field@sha256_20+offset` 内容哈希坐标，旧步骤被覆盖编辑后明确报 `REPLACED`；支持 `context: "users"` 跨窗查改口与 `field: "artifact"` 双验读取宿主转存的大输出文件。
 
 ---
@@ -105,7 +106,9 @@ agy-relay-memory/
 │   ├── exp-relay/               # 跨窗口零摘要接力引擎（MCP + Fail-Open Hook + Worker + 证据链）
 │   └── chat-history-mcp/        # 跨会话检索与实体反查引擎（SQLite FTS5 + 血缘折叠）
 └── tests/
-    └── test-synthetic.mjs       # 隔离临时目录的零污染合成端到端验收套件
+    ├── test-synthetic.mjs       # 隔离临时目录的零污染合成端到端验收套件
+    ├── test-regressions.mjs     # 架构边界、安装器幂等性、冷归档与召回回归套件
+    └── *.test.mjs               # 三文件分页交接、JSON 数组状态合并、轮次回读与窗口目录单测
 ```
 
 ---

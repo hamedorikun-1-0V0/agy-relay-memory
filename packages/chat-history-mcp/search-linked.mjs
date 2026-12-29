@@ -115,6 +115,114 @@ function indexNotes(db, options) {
 }
 
 const bodyReaders = new WeakMap();
+const BOILERPLATE_ENTITY_BASENAMES = new Set([
+  'readme.md', 'agents.md', 'gemini.md', 'claude.md', 'skill.md', 'changelog.md', 'license', 'license.md',
+  'package.json', 'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'tsconfig.json', 'jsconfig.json',
+  'pyproject.toml', 'requirements.txt', 'cargo.toml', 'cargo.lock', 'go.mod', 'go.sum', 'makefile',
+  '.gitignore', '.env', '.env.example', 'config.json', 'settings.json', 'meta.json', 'hooks.json', 'mcp_config.json',
+  'index.js', 'index.mjs', 'index.ts', 'index.tsx', 'index.html', 'main.js', 'main.ts', 'main.py', 'app.js', 'app.ts', 'app.py',
+]);
+const TEMP_OR_NOISE_PATH_RE = /(?:^|\/)(?:\.system_generated|\.user_uploaded|tempmediastorage|node_modules|\.git|tmp|temp)(?:\/|$)/i;
+
+function isEligibleEvolutionEntity(entityType, entityNorm) {
+  if (!entityNorm || (entityType !== 'file' && entityType !== 'ext_file')) return false;
+  const norm = String(entityNorm).replace(/\\/g, '/').toLowerCase();
+  if (TEMP_OR_NOISE_PATH_RE.test(norm)) return false;
+  const base = path.posix.basename(norm);
+  if (!base || BOILERPLATE_ENTITY_BASENAMES.has(base)) return false;
+  if (entityType === 'ext_file' && base.length < 10) return false;
+  return true;
+}
+
+function workspacesCompatible(wsA, wsB) {
+  const a = String(wsA || '').replace(/\\/g, '/').toLowerCase().trim();
+  const b = String(wsB || '').replace(/\\/g, '/').toLowerCase().trim();
+  if (!a || !b) return true;
+  return a === b || a.includes(b) || b.includes(a);
+}
+
+function findFollowupEvolutionSignpost(db, it, stmts, beforeMs = null) {
+  const curRoot = String(it.lineageRootId || it.bestChunk?.lineage_root_id || it.sessionId || '').toLowerCase();
+  if (!curRoot) return '';
+  const famSessions = stmts.familySessions.all(curRoot, curRoot);
+  let curFamilyMaxMs = Number(it.lastModifiedMs || 0);
+  for (const fsRow of famSessions) {
+    const ms = Number(fsRow.last_modified_ms || 0);
+    if (ms > curFamilyMaxMs) curFamilyMaxMs = ms;
+  }
+  if (curFamilyMaxMs <= 0) return '';
+
+  const entAgg = new Map();
+  const sidsToScan = famSessions.length > 0 ? famSessions.map((r) => r.session_id) : [it.sessionId];
+  for (const sid of sidsToScan) {
+    for (const er of stmts.sessionEntities.all(sid)) {
+      if (!isEligibleEvolutionEntity(er.entity_type, er.entity_norm)) continue;
+      const key = `${er.entity_type}::${er.entity_norm}`;
+      const prev = entAgg.get(key);
+      if (!prev) {
+        entAgg.set(key, { ...er });
+      } else {
+        prev.hit_count += er.hit_count;
+      }
+    }
+  }
+  if (entAgg.size === 0) return '';
+
+  const sortedEnts = [...entAgg.values()]
+    .sort((a, b) => (a.entity_type === 'file' ? 0 : 1) - (b.entity_type === 'file' ? 0 : 1) || b.hit_count - a.hit_count)
+    .slice(0, 12);
+
+  let best = null;
+  const curWs = it.bestChunk?.workspace || '';
+  for (const ent of sortedEnts) {
+    const peers = stmts.entityPeers.all(ent.entity_type, ent.entity_norm);
+    if (peers.length < 2 || peers.length >= 25) continue;
+    const roots = new Set();
+    let newestOther = null;
+    for (const p of peers) {
+      const pRoot = String(p.fam_root || p.session_id || '').toLowerCase();
+      roots.add(pRoot);
+      if (roots.size > 8) break;
+      if (pRoot === curRoot) continue;
+      const pMs = Number(p.last_modified_ms || 0);
+      if (pMs <= curFamilyMaxMs) continue;
+      if (beforeMs != null && pMs > beforeMs) continue;
+      if (ent.entity_type === 'ext_file' && !workspacesCompatible(curWs, p.workspace)) continue;
+      if (!newestOther || pMs > Number(newestOther.last_modified_ms || 0)) {
+        newestOther = p;
+      }
+    }
+    if (!newestOther || roots.size < 2 || roots.size > 8) continue;
+    let hasRevoke = false;
+    try {
+      const revPath = path.join(EXP_RELAY_SESSIONS_DIR, newestOther.session_id, 'revokes.jsonl');
+      hasRevoke = fs.existsSync(revPath) && fs.statSync(revPath).size > 0;
+    } catch {}
+    const rankScore =
+      (ent.entity_type === 'file' ? 100 : 0) +
+      (hasRevoke ? 30 : 0) +
+      (10 - roots.size) * 4 +
+      Number(newestOther.last_modified_ms || 0) / 1e13;
+    if (!best || rankScore > best.rankScore) {
+      best = {
+        rankScore,
+        entityType: ent.entity_type,
+        entityDisplay: ent.entity_display,
+        newerSession: newestOther,
+        hasRevoke,
+      };
+    }
+  }
+  if (!best) return '';
+  const labelName =
+    best.entityType === 'file'
+      ? path.posix.basename(String(best.entityDisplay).replace(/\\/g, '/'))
+      : best.entityDisplay;
+  const dateTag = String(best.newerSession.last_modified || '').slice(0, 10);
+  const titlePart = best.newerSession.title ? ' ' + shortText(best.newerSession.title, 42) : '';
+  const revokeTag = best.hasRevoke ? '（含变更登记）' : '';
+  return `   ↳ 后续关联：同核心文件 ${labelName} 在更晚独立会话 ${best.newerSession.session_id.slice(0, 8)} [${dateTag}${titlePart}]${revokeTag} 中有后续记录，注意核对新旧取舍`;
+}
 function readChunk(db, row) {
   if (row.locations !== undefined) return row;
   if (!bodyReaders.has(db)) {
@@ -675,6 +783,7 @@ function prepareSearchContext(args = {}, db) {
     sort,
     match,
     workspace,
+    beforeMs,
     sessionId,
     view,
     limit,
@@ -692,6 +801,24 @@ function renderSearchOutput(ctx) {
   const { shown } = paging;
   const titleLine = (hint) => '=== chat_history.search · 命中 ' + items.length + ' 组 · ' + hint + ' ===';
   const cards = [];
+
+  const evolutionStmts =
+    !ctx.sessionId && role === 'all' && shown.length > 0
+      ? {
+          familySessions: db.prepare(
+            'SELECT session_id, last_modified_ms FROM sessions WHERE lineage_root_id = ? ' +
+              'UNION SELECT session_id, last_modified_ms FROM sessions WHERE session_id = ?'
+          ),
+          sessionEntities: db.prepare(
+            "SELECT entity_type, entity_norm, entity_display, hit_count FROM entity_refs WHERE session_id = ? AND +entity_type IN ('file', 'ext_file')"
+          ),
+          entityPeers: db.prepare(
+            "SELECT CASE WHEN s.lineage_root_id != '' THEN s.lineage_root_id ELSE s.session_id END AS fam_root, s.session_id, s.title, s.workspace, s.last_modified, s.last_modified_ms " +
+              'FROM entity_refs e JOIN sessions s ON s.session_id = e.session_id ' +
+              'WHERE e.entity_type = ? AND e.entity_norm = ? ORDER BY s.last_modified_ms DESC LIMIT 25'
+          ),
+        }
+      : null;
 
   if (shown.length === 0) notes.push('未找到匹配的历史会话。可放宽范围，换关键词，或使用 search_entity 反查名称。');
   for (let i = 0; i < shown.length; i++) {
@@ -747,6 +874,10 @@ function renderSearchOutput(ctx) {
     }
     if (r.unresolved && r.unresolved !== '[]') lines.push('   仅有简版的步号 ' + r.unresolved);
     if (r.entities_summary && role === 'all') lines.push('   实体 ' + r.entities_summary);
+    if (evolutionStmts) {
+      const signpost = findFollowupEvolutionSignpost(db, it, evolutionStmts, ctx.beforeMs);
+      if (signpost) lines.push(signpost);
+    }
     const top = steps[0];
     const desc = top ? ' ' + readHint(top, short) : entity ? ' ' + entity : ' [标题或分词，按会话查 outline]';
     const group = it.foldedCount > 1 ? '（折叠 ' + it.foldedCount + ' 窗）' : '';
@@ -1212,7 +1343,9 @@ export function toolRead(args = {}, db) {
     if (userPositions.length > lastN) {
       selected = entries.slice(userPositions[userPositions.length - lastN]);
     } else {
-      selected = entries.slice(-100);
+      // A turn may contain hundreds of tool steps. Keep the prelude too
+      // when all human turns fit. The output budget below handles paging.
+      selected = userPositions.length ? entries : entries.slice(-100);
     }
   }
 
@@ -1267,6 +1400,12 @@ export function toolRead(args = {}, db) {
   if (meta?.workspace) pushLine(`工作区: ${meta.workspace} | 最后修改: ${meta.last_modified}`);
 
   if (issues.length) pushLine('未能解析 ' + issues.map((x) => x.file + ' 第 ' + x.line + ' 行').join('、'));
+  if (sMin === null && !userPositions.length && selected.length < entries.length) {
+    const first = entries[0]?.step_index;
+    const last = entries[entries.length - selected.length - 1]?.step_index;
+    const earlier = Number.isInteger(first) && Number.isInteger(last) ? '，更早记录可用 steps="' + first + '..' + last + '" 查看' : '';
+    pushLine('未识别到真人发言，仅显示最近 ' + selected.length + ' 条记录' + earlier + '。');
+  }
   if (!selected.length && sMin !== null) pushLine('该区间没有可用记录。请检查源会话和步号。');
   for (const orig of selected) {
     const step = orig.step_index;

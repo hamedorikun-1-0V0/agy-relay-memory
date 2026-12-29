@@ -33,7 +33,12 @@ export function indexWindow(data) {
   for(const e of data.steps){
     const step=e.step_index, r=parsed.get(step)
     byStep.set(step,[])
-    if(r && r.role!=='tool')add(e,'text',roleName(r),r.text)
+    if(r && r.role!=='tool') {
+      add(e,'text',roleName(r),r.text,r.isHuman&&r.media?.length?{media:r.media}:{})
+      // Existing /record citations for formerly unlabelled input remain readable.
+      if(r.isHuman&&!r.text&&!e.tool_calls?.length)
+        add(e,'record','metadata','',{reason:'USER_WITHOUT_TEXT',media:r.media})
+    }
     const calls=Array.isArray(e.tool_calls)?e.tool_calls:[]
     for(const [i,tc] of calls.entries()){
       const args=decode(tc.args??tc.arguments)

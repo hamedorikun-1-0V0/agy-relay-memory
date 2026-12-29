@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { filesFor, trajectory, UUID } from '../exp-relay/history/source.mjs';
 import { extractForkParentFromRawSummary } from '../exp-relay/lib/protobuf.mjs';
 import {
+  FORK_NOTICE_RE,
   extractCleanUserText,
   getTranscriptPaths,
   loadCanonicalEntries,
@@ -31,6 +32,10 @@ export const AGY_ROOT = process.env.AGY_HOME
   : path.join(HOME, '.gemini', 'antigravity');
 export const BRAIN_DIR = path.join(AGY_ROOT, 'brain');
 export const SUMMARY_DB_PATH = path.join(AGY_ROOT, 'conversation_summaries.db');
+export const ARCHIVE_DIR = path.join(AGY_ROOT, 'conversations_archive');
+export const COLD_CATALOG_PATH = path.join(ARCHIVE_DIR, 'cold-catalog.json');
+export const PRISM_CATALOG_PATH = path.join(ARCHIVE_DIR, '.last-catalog-index.json');
+export const ANNOTATIONS_DIR = path.join(AGY_ROOT, 'annotations');
 const RELAY_STATE_DIR = process.env.AGY_RELAY_STATE_DIR
   ? path.resolve(process.env.AGY_RELAY_STATE_DIR)
   : path.resolve(__dirname, '..', 'exp-relay', '.state');
@@ -84,6 +89,121 @@ export function parseTimestampMs(ts) {
   if (!Number.isNaN(d)) return d;
   const d2 = Date.parse(normalized.replace(/\.\d+/, ''));
   return Number.isNaN(d2) ? 0 : d2;
+}
+
+function formatUtcTimestamp(ms) {
+  const n = Number(ms || 0);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  return new Date(n).toISOString().replace('T', ' ').slice(0, 19);
+}
+
+function decodePbtxtString(rawStr) {
+  let hasByteEscape = false;
+  const bytes = [];
+  for (let i = 0; i < rawStr.length; i++) {
+    const ch = rawStr[i];
+    if (ch === '\\' && i + 1 < rawStr.length) {
+      const next = rawStr[i + 1];
+      if (next >= '0' && next <= '7') {
+        hasByteEscape = true;
+        let oct = next;
+        let step = 1;
+        while (step < 3 && i + 1 + step < rawStr.length && rawStr[i + 1 + step] >= '0' && rawStr[i + 1 + step] <= '7') {
+          oct += rawStr[i + 1 + step];
+          step++;
+        }
+        bytes.push(Number.parseInt(oct, 8));
+        i += step;
+        continue;
+      }
+      if (next === 'x' && i + 3 < rawStr.length && /^[0-9a-fA-F]{2}$/.test(rawStr.slice(i + 2, i + 4))) {
+        hasByteEscape = true;
+        bytes.push(Number.parseInt(rawStr.slice(i + 2, i + 4), 16));
+        i += 3;
+        continue;
+      }
+      i++;
+      if (next === 'n') bytes.push(10);
+      else if (next === 'r') bytes.push(13);
+      else if (next === 't') bytes.push(9);
+      else if (next === '"') bytes.push(34);
+      else if (next === '\\') bytes.push(92);
+      else bytes.push(...Buffer.from(next, 'utf8'));
+    } else {
+      bytes.push(...Buffer.from(ch, 'utf8'));
+    }
+  }
+  return hasByteEscape
+    ? Buffer.from(bytes).toString('utf8')
+    : rawStr.replace(/\\"/g, '"').replace(/\\n/g, ' ').replace(/\\\\/g, '\\');
+}
+
+function readAnnotationTitle(sid) {
+  try {
+    const fp = path.join(ANNOTATIONS_DIR, `${sid}.pbtxt`);
+    if (!fs.existsSync(fp)) return '';
+    const raw = fs.readFileSync(fp, 'utf8');
+    const tm = raw.match(/\btitle:\s*"((?:[^"\\]|\\.)*)"/);
+    return tm ? decodePbtxtString(tm[1]).replace(/\s+/g, ' ').trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+function extractForkParentFromLogHead(sid) {
+  try {
+    const { compact, full } = getTranscriptPaths(sid);
+    const tp = fs.existsSync(compact) ? compact : fs.existsSync(full) ? full : null;
+    if (!tp) return '';
+    const st = fs.statSync(tp);
+    const len = Math.min(st.size, 65536);
+    if (len <= 0) return '';
+    const fd = fs.openSync(tp, 'r');
+    try {
+      const buf = Buffer.alloc(len);
+      fs.readSync(fd, buf, 0, len, 0);
+      const fm = FORK_NOTICE_RE.exec(buf.toString('utf8'));
+      const pid = fm ? fm[1].toLowerCase() : '';
+      return UUID.test(pid) && pid !== sid ? pid : '';
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return '';
+  }
+}
+
+function loadArchiveCatalogEntries() {
+  const coldCatalogEntries = {};
+  let prismEntries = {};
+  const coldStoreDirs = [];
+  try {
+    if (fs.existsSync(ARCHIVE_DIR)) {
+      const ents = fs.readdirSync(ARCHIVE_DIR, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+      for (const ent of ents) {
+        const lowerName = ent.name.toLowerCase();
+        if (ent.isFile() && lowerName.endsWith('cold-catalog.json')) {
+          try {
+            const parsed = JSON.parse(fs.readFileSync(path.join(ARCHIVE_DIR, ent.name), 'utf8'));
+            if (parsed && typeof parsed.entries === 'object' && parsed.entries) {
+              Object.assign(coldCatalogEntries, parsed.entries);
+            }
+          } catch {}
+        } else if (ent.isDirectory() && (lowerName === 'cold-store' || lowerName.endsWith('-cold-store'))) {
+          coldStoreDirs.push(path.join(ARCHIVE_DIR, ent.name));
+        }
+      }
+    }
+  } catch {}
+  try {
+    if (fs.existsSync(PRISM_CATALOG_PATH)) {
+      const parsed = JSON.parse(fs.readFileSync(PRISM_CATALOG_PATH, 'utf8'));
+      if (parsed && typeof parsed.entries === 'object' && parsed.entries) {
+        prismEntries = parsed.entries;
+      }
+    }
+  } catch {}
+  return { coldCatalogEntries, prismEntries, coldStoreDirs };
 }
 
 // --- Database Lifecycle & Schema ---
@@ -530,19 +650,36 @@ export function syncIndex({ force = false, throttleMs = 2000, database } = {}) {
 
   const agyDb = new DatabaseSync(SUMMARY_DB_PATH, { readOnly: true, timeout: 3000 });
   let agyRows = [];
+  let agySubRows = [];
   try {
     agyDb.exec('PRAGMA busy_timeout = 3000;');
     agyRows = agyDb
       .prepare('SELECT * FROM conversation_summaries WHERE nesting_depth = 0')
       .all();
+    agySubRows = agyDb
+      .prepare('SELECT conversation_id FROM conversation_summaries WHERE nesting_depth > 0')
+      .all();
   } finally {
     agyDb.close();
   }
 
-  const { parentMap: relayParentMap, forkMap: relayForkMap, subagentSet } = loadExpRelayMeta();
+  const existingMap = new Map();
+  for (const row of db
+    .prepare(
+      'SELECT session_id, title, step_count, last_modified, lineage_root_id, workspace, fork_parent_id, relay_parent_id, has_transcript, transcript_mtime_ms, transcript_size, full_stamp, indexed_at_ms FROM sessions'
+    )
+    .all()) {
+    existingMap.set(row.session_id, row);
+  }
 
-  const parentOf = new Map();
-  const parsedMeta = [];
+  const { parentMap: relayParentMap, forkMap: relayForkMap, subagentSet } = loadExpRelayMeta();
+  const knownSubagentSids = new Set(subagentSet);
+  for (const sr of agySubRows) {
+    const sid = String(sr.conversation_id || '').toLowerCase();
+    if (UUID.test(sid)) knownSubagentSids.add(sid);
+  }
+
+  const parsedMetaMap = new Map();
   for (const r of agyRows) {
     const sid = String(r.conversation_id || '').toLowerCase();
     if (!UUID.test(sid)) continue;
@@ -550,10 +687,8 @@ export function syncIndex({ force = false, throttleMs = 2000, database } = {}) {
     const colFork = UUID.test(rawColParent) && rawColParent !== sid ? rawColParent : '';
     const forkParent = extractForkParentFromRawSummary(r.raw_summary) || colFork || relayForkMap.get(sid) || '';
     const relayParent = relayParentMap.get(sid) || '';
-    if (relayParent) parentOf.set(sid, relayParent);
-    else if (forkParent) parentOf.set(sid, forkParent);
 
-    parsedMeta.push({
+    parsedMetaMap.set(sid, {
       sessionId: sid,
       title: String(r.title || '').replace(/\s+/g, ' ').trim(),
       workspace: cleanWorkspaceUris(r.workspace_uris),
@@ -564,6 +699,117 @@ export function syncIndex({ force = false, throttleMs = 2000, database } = {}) {
       forkParentId: forkParent,
       relayParentId: relayParent,
     });
+  }
+
+  // Merge cold-tiered main conversations (*cold-catalog.json & Prism .last-catalog-index.json)
+  // that Antigravity's summary store reconciliation removed from conversation_summaries.db.
+  const { coldCatalogEntries, prismEntries, coldStoreDirs } = loadArchiveCatalogEntries();
+  for (const [rawKey, entry] of Object.entries(coldCatalogEntries)) {
+    if (!entry || typeof entry !== 'object') continue;
+    const sid = String(entry.id || rawKey || '').toLowerCase();
+    if (!UUID.test(sid)) continue;
+    if (entry.isSubagent === true || Number(entry.nestingDepth || 0) > 0 || knownSubagentSids.has(sid)) {
+      knownSubagentSids.add(sid);
+      continue;
+    }
+    const rawFork = String(entry.forkParentId || '').trim().toLowerCase();
+    const entryFork = UUID.test(rawFork) && rawFork !== sid ? rawFork : '';
+    const rawRelay = String(entry.relayParentId || '').trim().toLowerCase();
+    const entryRelay = UUID.test(rawRelay) && rawRelay !== sid ? rawRelay : '';
+    const existingHot = parsedMetaMap.get(sid);
+    if (existingHot) {
+      if (!existingHot.workspace && entry.workspaceUris) {
+        existingHot.workspace = cleanWorkspaceUris(entry.workspaceUris);
+      }
+      if (!existingHot.forkParentId && entryFork) existingHot.forkParentId = entryFork;
+      if (!existingHot.relayParentId && entryRelay) existingHot.relayParentId = entryRelay;
+      if (!existingHot.title && entry.title) {
+        existingHot.title = String(entry.title).replace(/\s+/g, ' ').trim();
+      }
+      continue;
+    }
+    const { compact, full } = getTranscriptPaths(sid);
+    const hasColdDb = coldStoreDirs.some((dir) => fs.existsSync(path.join(dir, `${sid}.db`)));
+    if (!fs.existsSync(compact) && !fs.existsSync(full) && !hasColdDb) continue;
+
+    const prev = existingMap.get(sid);
+    const forkParent =
+      entryFork ||
+      relayForkMap.get(sid) ||
+      (prev?.fork_parent_id ? String(prev.fork_parent_id).toLowerCase() : '') ||
+      extractForkParentFromLogHead(sid) ||
+      '';
+    const relayParent = entryRelay || relayParentMap.get(sid) || '';
+    const lastModifiedMs = Number(entry.updatedMs || 0) || parseTimestampMs(entry.lastModifiedTime);
+    const lastModified = entry.lastModifiedTime
+      ? String(entry.lastModifiedTime).slice(0, 19)
+      : formatUtcTimestamp(lastModifiedMs);
+    const title = String(entry.title || prev?.title || readAnnotationTitle(sid) || '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    parsedMetaMap.set(sid, {
+      sessionId: sid,
+      title,
+      workspace: cleanWorkspaceUris(entry.workspaceUris) || prev?.workspace || '',
+      stepCount: Number(entry.stepCount || prev?.step_count || 0),
+      lastModified,
+      lastModifiedMs,
+      nestingDepth: 0,
+      forkParentId: forkParent,
+      relayParentId: relayParent,
+    });
+  }
+
+  for (const [rawKey, entry] of Object.entries(prismEntries)) {
+    if (!entry || typeof entry !== 'object') continue;
+    const sid = String(rawKey || '').toLowerCase();
+    if (!UUID.test(sid)) continue;
+    if (entry.subagent === true || knownSubagentSids.has(sid)) {
+      knownSubagentSids.add(sid);
+      continue;
+    }
+    if (parsedMetaMap.has(sid)) continue;
+    const { compact, full } = getTranscriptPaths(sid);
+    if (!fs.existsSync(compact) && !fs.existsSync(full)) continue;
+
+    const prev = existingMap.get(sid);
+    const forkParent =
+      relayForkMap.get(sid) ||
+      (prev?.fork_parent_id ? String(prev.fork_parent_id).toLowerCase() : '') ||
+      extractForkParentFromLogHead(sid) ||
+      '';
+    const relayParent = relayParentMap.get(sid) || '';
+    const lastModifiedMs = Number(entry.lastModifiedMs || 0);
+    const lastModified = formatUtcTimestamp(lastModifiedMs) || prev?.last_modified || '';
+    const title = String(entry.title || prev?.title || readAnnotationTitle(sid) || '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    parsedMetaMap.set(sid, {
+      sessionId: sid,
+      title,
+      workspace: prev?.workspace || '',
+      stepCount: Number(entry.stepCount || prev?.step_count || 0),
+      lastModified,
+      lastModifiedMs,
+      nestingDepth: 0,
+      forkParentId: forkParent,
+      relayParentId: relayParent,
+    });
+  }
+
+  const parsedMeta = [...parsedMetaMap.values()];
+  const parentOf = new Map();
+  for (const m of parsedMeta) {
+    if (m.relayParentId) parentOf.set(m.sessionId, m.relayParentId);
+    else if (m.forkParentId) parentOf.set(m.sessionId, m.forkParentId);
+  }
+  for (const [cid, pid] of relayParentMap.entries()) {
+    if (!parentOf.has(cid)) parentOf.set(cid, pid);
+  }
+  for (const [cid, fid] of relayForkMap.entries()) {
+    if (!parentOf.has(cid)) parentOf.set(cid, fid);
   }
 
   const resolveRoot = (sid) => {
@@ -577,15 +823,6 @@ export function syncIndex({ force = false, throttleMs = 2000, database } = {}) {
     }
     return cur;
   };
-
-  const existingMap = new Map();
-  for (const row of db
-    .prepare(
-      'SELECT session_id, title, step_count, last_modified, lineage_root_id, workspace, fork_parent_id, relay_parent_id, has_transcript, transcript_mtime_ms, transcript_size, full_stamp, indexed_at_ms FROM sessions'
-    )
-    .all()) {
-    existingMap.set(row.session_id, row);
-  }
 
   const upsertSession = db.prepare(`
     INSERT INTO sessions (
@@ -826,9 +1063,14 @@ export function syncIndex({ force = false, throttleMs = 2000, database } = {}) {
 
     for (const oldSid of existingMap.keys()) {
       if (!activeSids.has(oldSid)) {
-        delChunks.run(oldSid);
-        delEntities.run(oldSid);
-        db.prepare('DELETE FROM sessions WHERE session_id = ?').run(oldSid);
+        const { compact, full } = getTranscriptPaths(oldSid);
+        const keepSurvivingMainLog =
+          !knownSubagentSids.has(oldSid) && (fs.existsSync(compact) || fs.existsSync(full));
+        if (!keepSurvivingMainLog) {
+          delChunks.run(oldSid);
+          delEntities.run(oldSid);
+          db.prepare('DELETE FROM sessions WHERE session_id = ?').run(oldSid);
+        }
       }
     }
 

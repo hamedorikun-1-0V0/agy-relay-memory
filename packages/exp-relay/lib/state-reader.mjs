@@ -4,6 +4,7 @@ import path from 'node:path';
 import {
   sessionDirOf,
   loadSessionMeta,
+  sliceUtf16Safe,
 } from './paths.mjs';
 import { resolveLineageChain } from './lineage.mjs';
 import { noteId } from '../history/evidence.mjs';
@@ -64,6 +65,23 @@ export function checkAnchorOnDisk(anchor) {
   return hay.indexOf(needle, first + 1) === -1 ? 'ok' : 'ambiguous';
 }
 
+export function normalizeItemKey(text) {
+  return String(text ?? '')
+    .trim()
+    .replace(/[\s\u3000]+/g, ' ')
+    .replace(/[。；;，,！!？?.]+$/u, '')
+    .toLowerCase();
+}
+
+export function toEntryItems(val) {
+  if (val === undefined) return null;
+  if (Array.isArray(val)) {
+    return val.map((x) => String(x ?? '').trim()).filter(Boolean);
+  }
+  const s = String(val ?? '').trim();
+  return s ? [s] : [];
+}
+
 export function groupTasks(entries) {
   const byId = new Map();
   for (const entry of entries) {
@@ -86,22 +104,75 @@ export function groupTasks(entries) {
 
   for (const task of byId.values()) {
     task.origins = {};
+    task.mergedLists = {
+      confirmed_decisions: [],
+      dead_ends: [],
+      open_questions: [],
+    };
     const closed = (e) => e.status === 'done' || e.status === 'superseded';
     if (closed(task.latest)) continue;
+
+    let cycleStart = 0;
+    for (let i = task.entries.length - 1; i >= 0; i--) {
+      if (closed(task.entries[i])) {
+        cycleStart = i + 1;
+        break;
+      }
+    }
+
+    for (const [field, property] of Object.entries({
+      confirmed_decisions: 'confirmedDecisions',
+      dead_ends: 'deadEnds',
+      open_questions: 'openQuestions',
+    })) {
+      const merged = new Map();
+      let lastOrigin = null;
+      for (let i = cycleStart; i < task.entries.length; i++) {
+        const e = task.entries[i];
+        const items = toEntryItems(e[field]);
+        if (items === null) continue;
+        if (items.length === 0) {
+          merged.clear();
+          lastOrigin = null;
+          continue;
+        }
+        const isArr = Array.isArray(e[field]);
+        for (const [idx, text] of items.entries()) {
+          const key = normalizeItemKey(text);
+          if (!key) continue;
+          const prev = merged.get(key);
+          const itemObj = { text, entry: e, itemIndex: isArr ? idx : null };
+          if (!prev) {
+            merged.set(key, itemObj);
+          } else if (/[#@]/.test(text) && !/[#@]/.test(prev.text)) {
+            merged.set(key, itemObj);
+          }
+        }
+        lastOrigin = e;
+      }
+      const arr = [...merged.values()];
+      task.mergedLists[field] = arr;
+      if (arr.length > 0 && lastOrigin) {
+        task.origins[field] = lastOrigin;
+        task[property] = arr.map((x) => x.text);
+      }
+    }
+
     for (const [field, property] of Object.entries({
       next_step: 'nextStep',
       done_when: 'doneWhen',
-      dead_ends: 'deadEnds',
-      confirmed_decisions: 'confirmedDecisions',
       open_proposals: 'openProposals',
       anchors: 'anchors',
     })) {
-      for (let i = task.entries.length - 1; i >= 0; i--) {
+      for (let i = task.entries.length - 1; i >= cycleStart; i--) {
         const e = task.entries[i];
-        if (closed(e)) break;
         const value = e[field];
         if (value === undefined) continue;
-        if (field === 'anchors' ? !Array.isArray(value) || !value.length : !String(value ?? '').trim()) break;
+        const isCleared =
+          field === 'anchors' || Array.isArray(value)
+            ? !Array.isArray(value) || value.length === 0
+            : !String(value ?? '').trim();
+        if (isCleared) break;
         task.origins[field] = e;
         if (e === task.latest || !['open_proposals', 'next_step'].includes(field)) task[property] = value;
         break;
@@ -133,9 +204,15 @@ export function renderAnchorSnippets(tasks) {
         const matchLineCount = needle.split('\n').length;
         const from = Math.max(0, startLine0 - 6);
         const to = Math.min(lines.length, startLine0 + matchLineCount + 8);
+        const MAX_ANCHOR_LINE_CHARS = 320;
         const numbered = [];
         for (let i = from; i < to; i++) {
-          numbered.push(`${String(i + 1).padStart(4, ' ')} | ${lines[i]}`);
+          const rawLine = lines[i];
+          const shownLine =
+            rawLine.length > MAX_ANCHOR_LINE_CHARS
+              ? `${sliceUtf16Safe(rawLine, 0, MAX_ANCHOR_LINE_CHARS)} …[单行共 ${rawLine.length} 字符，已截断]`
+              : rawLine;
+          numbered.push(`${String(i + 1).padStart(4, ' ')} | ${shownLine}`);
         }
         blocks.push(
           [

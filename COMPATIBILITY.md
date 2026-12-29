@@ -3,7 +3,7 @@
 ## Runtime Requirements
 
 - **Node.js**: v24.0+ recommended (uses built-in `node:sqlite`, `fs`, `crypto`, `fetch`, `WebSocket`; zero npm dependencies).
-- **Antigravity Desktop**: Verified on Antigravity `2.37` – `2.41.1`.
+- **Antigravity Desktop**: Verified on Antigravity `2.37` – `2.43.1`.
 - **Operating Systems**: Windows 10/11 (primary production validation), macOS and Linux (cross-platform path support for Antigravity config, CDP port discovery, `file:///` attachment URIs, and POSIX entity paths).
 
 ## Local Antigravity Contracts Used
@@ -19,7 +19,7 @@ This project runs 100% locally and never modifies Antigravity binaries. It inter
    - `GetCascadeTrajectory`, `GetCascadeModelConfigData`, `GetAgentScripts`
    - `StartCascade`, `SendUserCascadeMessage`, `UpdateConversationAnnotations` (used only when initiating a window relay in `full` mode)
 3. **Optional Foreground Tab Auto-Focus (CDP)**
-   - Reads `DevToolsActivePort` (`%APPDATA%/Antigravity` on Windows, `~/Library/Application Support/Antigravity` on macOS, `$XDG_CONFIG_HOME/Antigravity` or `~/.config/Antigravity` on Linux) and uses `history.pushState` to switch the active tab onto the newly relayed window.
+   - Reads `DevToolsActivePort` (`%APPDATA%/Antigravity` on Windows, `~/Library/Application Support/Antigravity` on macOS, `$XDG_CONFIG_HOME/Antigravity` or `~/.config/Antigravity` on Linux) and uses `history.pushState` to switch the active tab onto the newly relayed window (on Windows, if an `Antigravity.exe` renderer working set reaches `rendererHardReloadThresholdMb`, default `1400` MB, it switches once via `location.replace` during relay to reclaim accumulated Blink/Wasm memory; set `0` in `.state/config.json` to disable).
    - If Antigravity is launched without remote debugging enabled, auto-focus is skipped gracefully without affecting relay delivery (the new window still starts autonomously and appears in the conversation sidebar; the relay prompt wording automatically adapts so the model does not tell the user the UI will jump).
 
 ## Safety Guarantees
@@ -35,4 +35,5 @@ This project runs 100% locally and never modifies Antigravity binaries. It inter
 
 - **Global `chat_history.search` scope**: Indexes user/assistant dialogue and extracted entities (paths, URLs, filenames, CLI commands). Raw tool outputs and stack traces are searchable within a known session or relay chain via `scope: "session" | "chain"` (or `exp_relay/history`), not across unindexed global sessions.
 - **Default Main Agent & Hooks**: Antigravity attaches custom lifecycle hooks via custom agent definitions (`~/.gemini/config/agents/<name>/agent.md` + `hooks.json`). In `full` mode, users without an existing custom agent can use the generated `agy-relay-default` agent (which inherits all built-in tools and customizations).
-- **Runtime Language Scope (`--lang=en`)**: `--lang=en` switches the injected system prompt block and generated `agy-relay-default` description to English. Internal handoff documents (`handoff-to-wN.md`), MCP tool descriptions, and runtime diagnostics currently remain in Chinese (modern frontier models read and act on them reliably regardless of user conversation language).
+- **Handoff format.** The existing dialogue and notes paths remain valid. New full-mode handoffs also list `handoff-to-wN.users.md` and any `.part-N.md` continuations. Follow the seed's paths, including for old relays that predate the user file. Text and attachment descriptors stay local until those documents are read into a model context. This adds context usage and may bring older user data into the next model request. The history-only install does not start relays.
+- **Runtime language.** `--lang=en` sets the installed prompt and generated agent description. Internal handoff documents, MCP tool descriptions and runtime diagnostics remain in Chinese.

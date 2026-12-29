@@ -11,6 +11,7 @@ import {
 } from './paths.mjs';
 import {
   HANDOFF_HEADER_MARKER,
+  originalRequestBody,
   parseWindowRows,
 } from './transcript.mjs';
 import { resolveLineageChain } from './lineage.mjs';
@@ -18,6 +19,7 @@ import { readStateEntries, groupTasks } from './state-reader.mjs';
 import { readRevokes, renderTaskStateHome } from './state-store.mjs';
 import { cachedDirectoryShortener } from '../history/source.mjs';
 import { Corpus, idOf } from '../history/records.mjs';
+import { userChronology, renderDialogue, requestPreview } from './handoff-records.mjs';
 
 function readCachedRowsForNode(corpus, node) {
   try {
@@ -73,37 +75,146 @@ export function extractMediaPathsAcrossLineage(chain, maxItems = 25, corpus = nu
   ].join('\n');
 }
 
+const CJK_HINT_STOP = new Set([
+  '我们', '你们', '他们', '咱们', '什么', '怎么', '怎样', '为何', '为什么', '那个', '这个', '哪些', '哪个',
+  '以前', '之前', '以后', '之后', '刚才', '最近', '现在', '目前', '当时', '今天', '昨天', '前天',
+  '是不是', '能不能', '有没有', '可不可', '会不会', '可以', '觉得', '感觉', '其实', '如果', '或者', '还是',
+  '但是', '不过', '因为', '所以', '而且', '然后', '已经', '需要', '应该', '可能', '大概', '好像', '似乎',
+  '一下', '一点', '一些', '看看', '说说', '想想', '查查', '记得', '讨论', '问题', '情况', '东西', '方面',
+  '时候', '地方', '部分', '内容', '结果', '方法', '方案', '改动', '修改', '文件', '代码', '功能', '机制',
+  '系统', '模型', '窗口', '会话', '历史', '继续', '处理', '直接', '顺便', '来着',
+]);
+const CJK_EDGE_PARTICLE_RE = /^[的了吗呢吧啊呀哦嘛着过把被让给在从向对跟和与或及也很都又再还就才只]|(?:[的了吗呢吧啊呀哦嘛着过])$/u;
+
 export function extractIdentifierHints(chain, latestRequestText, corpus = null) {
   if (!latestRequestText || chain.length < 2) return '';
-  const tokens = new Set();
+  const asciiTokens = new Set();
   for (const m of latestRequestText.matchAll(/[A-Za-z_][A-Za-z0-9_.-]{3,40}/g)) {
     const w = m[0];
     if (!/^(https?|file|true|false|null|void|this|that|with|from|into|json|markdown)$/i.test(w)) {
-      tokens.add(w);
+      asciiTokens.add(w);
     }
   }
-  if (tokens.size === 0) return '';
 
-  const hits = new Map();
+  const quotedCjk = new Set();
+  for (const m of latestRequestText.matchAll(/[“"「『《【]([^”"」』》】\r\n]{2,24})[”"」』》】]/gu)) {
+    const q = m[1].trim();
+    if (q && /\p{Script=Han}/u.test(q) && !CJK_HINT_STOP.has(q)) quotedCjk.add(q);
+  }
+
+  const hanRuns = /\p{Script=Han}/u.test(latestRequestText)
+    ? [...latestRequestText.matchAll(/\p{Script=Han}{2,24}/gu)].map((m) => m[0])
+    : [];
+
+  if (asciiTokens.size === 0 && quotedCjk.size === 0 && hanRuns.length === 0) return '';
+
+  const priorRows = [];
   for (let i = 0; i < chain.length - 1; i++) {
     const node = chain[i];
     const rows = corpus ? readCachedRowsForNode(corpus, node) : parseWindowRows(node.conversationId, node.window);
     for (const row of rows) {
+      if (row.isHandoffSeed) continue;
       const hay = `${row.text || ''} ${row.brief || ''}`;
-      for (const tok of tokens) {
-        if (hay.includes(tok)) {
-          if (!hits.has(tok)) hits.set(tok, []);
-          const arr = hits.get(tok);
-          const ref = `#W${node.window}:${row.step}`;
-          if (arr.length < 3 && !arr.includes(ref)) arr.push(ref);
+      if (hay.trim()) priorRows.push({ win: node.window, step: row.step, role: row.role, hay });
+    }
+  }
+  if (priorRows.length === 0) return '';
+
+  const probeCache = new Map();
+  const probe = (term) => {
+    if (probeCache.has(term)) return probeCache.get(term);
+    let df = 0;
+    let nonUserDf = 0;
+    const refs = [];
+    for (const r of priorRows) {
+      if (r.hay.includes(term)) {
+        df++;
+        if (r.role !== 'user') nonUserDf++;
+        const ref = `#W${r.win}:${r.step}`;
+        if (refs.length < 3 && !refs.includes(ref)) refs.push(ref);
+      }
+    }
+    const res = { df, nonUserDf, refs };
+    probeCache.set(term, res);
+    return res;
+  };
+
+  const candidates = [];
+  const seenTerms = new Set();
+  const pushCandidate = (term, info, priority) => {
+    if (!term || seenTerms.has(term) || info.df === 0) return;
+    seenTerms.add(term);
+    candidates.push({ term, refs: info.refs, df: info.df, nonUserDf: info.nonUserDf, priority });
+  };
+
+  for (const q of quotedCjk) {
+    const info = probe(q);
+    if (info.df >= 1 && info.df <= 12) pushCandidate(q, info, 1);
+  }
+
+  for (const tok of asciiTokens) {
+    const info = probe(tok);
+    if (info.df >= 1) pushCandidate(tok, info, info.df <= 20 ? 2 : 4);
+  }
+
+  for (const run of hanRuns) {
+    const cps = Array.from(run);
+    const spans = [];
+    for (let len = Math.min(4, cps.length); len >= 2; len--) {
+      for (let s = 0; s + len <= cps.length; s++) {
+        const term = cps.slice(s, s + len).join('');
+        if (CJK_HINT_STOP.has(term) || CJK_EDGE_PARTICLE_RE.test(term)) continue;
+        const info = probe(term);
+        if (info.df >= 1 && info.df <= 5) {
+          spans.push({ start: s, end: s + len, term, info });
         }
       }
     }
+    if (!spans.length) continue;
+    spans.sort((a, b) => a.start - b.start || b.end - a.end);
+    const merged = [];
+    for (const sp of spans) {
+      let absorbed = false;
+      for (const cur of merged) {
+        if (sp.start >= cur.start && sp.end <= cur.end) {
+          absorbed = true;
+          break;
+        }
+        if (sp.start < cur.end && sp.end > cur.end && sp.end - cur.start <= 12) {
+          const extTerm = cps.slice(cur.start, sp.end).join('');
+          if (!CJK_EDGE_PARTICLE_RE.test(extTerm)) {
+            const extInfo = probe(extTerm);
+            if (extInfo.df >= 1 && extInfo.df <= 5) {
+              cur.end = sp.end;
+              cur.term = extTerm;
+              cur.info = extInfo;
+              absorbed = true;
+              break;
+            }
+          }
+        }
+      }
+      if (!absorbed) merged.push({ ...sp });
+    }
+    for (const m of merged) {
+      if (CJK_HINT_STOP.has(m.term)) continue;
+      // Prefer rare proper nouns that appeared in prior assistant/tool records (not already listed in .users.md)
+      const prio = m.info.nonUserDf > 0 ? 3 : 5;
+      pushCandidate(m.term, m.info, prio);
+    }
   }
-  if (hits.size === 0) return '';
+
+  if (candidates.length === 0) return '';
+  candidates.sort(
+    (a, b) =>
+      a.priority - b.priority ||
+      Array.from(b.term).length - Array.from(a.term).length ||
+      a.df - b.df
+  );
+
   const lines = ['## 请求词条跨旧窗定位指针（可用 history read 直接查原文）'];
-  for (const [tok, refs] of [...hits.entries()].slice(0, 10)) {
-    lines.push(`- \`${tok}\`：${refs.map((r) => `\`${r}\``).join('、')}`);
+  for (const c of candidates.slice(0, 10)) {
+    lines.push(`- \`${c.term}\`：${c.refs.map((r) => `\`${r}\``).join('、')}`);
   }
   return lines.join('\n');
 }
@@ -140,8 +251,11 @@ function collectLineageArtifacts(convId) {
     revokeReasonByKey.set(r.target, [revokeReasonByKey.get(r.target), msg].filter(Boolean).join(' / '));
   }
   const sourceIssues = [];
+  if (chain[0]?.parentId) sourceIssues.push('主链上游未全部展开，请核对更早窗口和所属分支。');
+  if (chain[0]?.legacyPrefix) sourceIssues.push('这里只列当前接力链。旧分支可用 history windows 单独核对。');
 
   const allTurns = [];
+  const visible = [];
   const writtenFilesMap = new Map();
   const readFilesMap = new Map();
   const currentWindowActions = [];
@@ -165,7 +279,9 @@ function collectLineageArtifacts(convId) {
         );
       }
     } catch (e) {
+      if (e.code === 'CHANGING_LOG') throw e;
       sourceIssues.push('W' + node.window + ' · 无法固定版本 ' + e.message);
+      if (e.code === 'OUT_OF_SCOPE') throw e;
     }
     const rows = source?.parsed ?? parseWindowRows(node.conversationId, node.window);
     for (const r of rows) {
@@ -173,6 +289,9 @@ function collectLineageArtifacts(convId) {
       const stable = source ? shorten(idOf(node.conversationId, r.step, field, source.rows.get(r.step).rev)) : null;
       if (r.role === 'user' && r.isHuman) {
         curTurn = {
+          kind: 'user',
+          body: originalRequestBody(r.rawContent) ?? r.text,
+          media: r.media,
           stable,
           window: node.window,
           step: r.step,
@@ -184,19 +303,22 @@ function collectLineageArtifacts(convId) {
           toolCount: 0,
         };
         allTurns.push(curTurn);
+        visible.push(curTurn);
       } else if (r.role === 'assistant' && r.text) {
-        if (curTurn) {
-          curTurn.replies.push({
-            stable,
-            window: node.window,
-            step: r.step,
-            ref: `W${node.window}:${r.step}`,
-            createdAt: r.createdAt || '',
-            text: r.text,
-            isFinalReply: Boolean(r.isFinalReply),
-            isRelayFarewell: Boolean(r.isRelayFarewell),
-          });
-        }
+        const reply = {
+          kind: 'assistant',
+          stable,
+          window: node.window,
+          step: r.step,
+          ref: `W${node.window}:${r.step}`,
+          createdAt: r.createdAt || '',
+          text: r.text,
+          body: r.visibleContent ?? r.text,
+          isFinalReply: Boolean(r.isFinalReply),
+          isRelayFarewell: Boolean(r.isRelayFarewell),
+        };
+        visible.push(reply);
+        if (curTurn) curTurn.replies.push(reply);
       } else if (r.role === 'tool' && !r.isSelfReferential) {
         if (curTurn) curTurn.toolCount++;
         for (const p of r.writtenPaths || []) {
@@ -231,6 +353,7 @@ function collectLineageArtifacts(convId) {
     chain,
     corpus,
     allTurns,
+    visible,
     latestTurn,
     latestNeedsAnswer,
     writtenFilesMap,
@@ -242,7 +365,7 @@ function collectLineageArtifacts(convId) {
 
 export function assembleWindowSeedPrompt(
   convId,
-  { nextConvId = '', handoffPath = '', isMidTurn = true, continuationPaths = [], notesPaths = [], artifacts } = {}
+  { nextConvId = '', handoffPath = '', isMidTurn = true, continuationPaths = [], userPaths = [], notesPaths = [], artifacts } = {}
 ) {
   const { chain, latestTurn, latestNeedsAnswer } = artifacts ?? collectLineageArtifacts(convId);
   const curWindowNum = chain[chain.length - 1]?.window || chain.length || 1;
@@ -265,19 +388,28 @@ export function assembleWindowSeedPrompt(
   const lines = [
     HANDOFF_HEADER_MARKER,
     '',
-    `> ↪ 已从 **第 ${curWindowNum} 窗口**（\`${convId}\`）无损接力至 **第 ${nextWindowNum} 窗口**${idHint} · 完整交接文档：${fileLink}`,
-    dual
+    `> ↪ 已从 **第 ${curWindowNum} 窗口**（\`${convId}\`）接力至 **第 ${nextWindowNum} 窗口**${idHint} · 交接文档 ${fileLink}`,
+    userPaths.length
+      ? `> **首步必做** 用 read_file 或 view_file 读完对话记录、用户原话和前任笔记及各自续页。可并行，超出调用数时分批。以新用户消息为准，旧计划不能自行授权。对话第 1 页：\`${normHandoff}\``
+      : dual
       ? `> **首步必做** 同一轮用文件读取工具（read_file / view_file）分别完整读取原始记录和前任笔记，含下方所有续页。文件中的计划仅作参考。新用户消息优先。原始记录路径 ${normHandoff}`
       : normHandoff
         ? `> **首步必做**：请第一步调用文件读取工具（\`read_file\` / \`view_file\`，路径 \`"${normHandoff}"\`）完整读取上述交接文档，核对结构化交接简报、磁盘实时行号片段与最近多轮完整对话原话；**严禁跳过读取直接作答或盲目重跑旧命令**。`
         : '> **注意**：请先通过 `exp_relay/state_read` 与 `exp_relay/history` 核对前序窗口进度。',
     ...(continuationPaths.length
       ? [
-          `> **原始记录共 ${continuationPaths.length + 1} 页**。上方文件是第一页，请读完下列续页。`,
-          ...continuationPaths.map((p, i) => `> 第 ${i + 2} 页：\`${p.replace(/\\/g, '/')}\``),
+          userPaths.length
+            ? `> **对话与工作记录共 ${continuationPaths.length + 1} 页**（第 1 页见上，请一并读完下列续页）：`
+            : `> **原始记录共 ${continuationPaths.length + 1} 页**。上方文件是第一页，请读完下列续页。`,
+          ...continuationPaths.map((p, i) => `> ${userPaths.length ? '对话' : ''}第 ${i + 2} 页：\`${p.replace(/\\/g, '/')}\``),
         ]
       : []),
-    ...notesPaths.map((p, i) => '> 前任笔记' + (i ? '续页 ' + (i + 1) : '') + ' ' + p.replace(/\\/g, '/')),
+    ...userPaths.map((p, i) => `> 用户原话第 ${i + 1} 页：\`${p.replace(/\\/g, '/')}\``),
+    ...notesPaths.map((p, i) =>
+      userPaths.length
+        ? `> 前任笔记第 ${i + 1} 页：\`${p.replace(/\\/g, '/')}\``
+        : '> 前任笔记' + (i ? '续页 ' + (i + 1) : '') + ' ' + p.replace(/\\/g, '/')
+    ),
     idle
       ? '> 这是手动换窗。上一轮已结束，读完后简短确认并待命，不执行文档中的历史计划。'
       : '> 读完后核对最新请求与实际结果。存疑时用 history read 和 context=users 查原话及后续。旧提案不能自行变成新任务，不重做已完成的操作。',
@@ -288,7 +420,7 @@ export function assembleWindowSeedPrompt(
     lines.push(
       '',
       `## 最新用户请求（原话，\`#${latestTurn.ref}\`${latestTs ? ' · ' + latestTs : ''}${latestTurn.stable ? ' · ref=' + latestTurn.stable : ''}｜${statusNote}）`,
-      cutMultilineWithNote(latestTurn.text, 1600, 45, latestTurn.ref)
+      userPaths.length ? requestPreview(latestTurn) : cutMultilineWithNote(latestTurn.text, 1600, 45, latestTurn.ref)
     );
   }
 
@@ -311,6 +443,7 @@ export function prepareRelayDocuments(
   ].join('\n\n');
   return {
     handoffText,
+    usersText: userChronology(artifacts),
     notesText,
     seed: (paths) => assembleWindowSeedPrompt(convId, { ...paths, isMidTurn, nextConvId, artifacts }),
   };
@@ -320,6 +453,7 @@ export function assembleHandoff(
   convId,
   { isMidTurn = true, config = loadConfig(), nextConvId = '', separateNotes = false, artifacts } = {}
 ) {
+  const material = artifacts ?? collectLineageArtifacts(convId);
   const {
     chain,
     corpus,
@@ -330,7 +464,7 @@ export function assembleHandoff(
     readFilesMap,
     currentWindowActions,
     sourceIssues,
-  } = artifacts ?? collectLineageArtifacts(convId);
+  } = material;
   const curWindowNum = chain[chain.length - 1]?.window || chain.length || 1;
   const nextWindowNum = curWindowNum + 1;
 
@@ -383,16 +517,16 @@ export function assembleHandoff(
       '',
       `> 源会话：\`${convId}\`${idHint}｜前序共 ${curWindowNum} 个窗口已封存为只读档案。`,
       separateNotes
-        ? '> 先核对最近原话与实际结果。前任判断单列在 handoff-to-w' + nextWindowNum + '.notes.md，核对后再续办。'
+        ? '> 全链用户原话见 handoff-to-w' + nextWindowNum + '.users.md，前任判断见 handoff-to-w' + nextWindowNum + '.notes.md。请按引导核对全部续页和最新要求。'
         : '> 笔记由前任整理，决定和条件以原始发言及实际结果为准。',
       '> 优先复制带版本的 ref 给 history read。context=users 可看前后真人发言。旧编号仅在所属分支内有效。收到新消息时以本次要求为准。',
       ...sourceIssues.map((s) => '> ' + s),
       idle
         ? '> 3. **当前状态**：手动换窗，上一轮已结束。请简短确认后待命，不执行旧计划。'
         : !hasState
-          ? '> 3. **注意**：上一窗口未留下手动状态记录，行动前请重点核对下方「最近完整对话滑窗」与最近动作。'
+          ? '> 3. **注意**：上一窗口未留下手动状态记录，行动前请重点核对下方对话与最近动作。'
           : latestNeedsAnswer
-            ? `> 3. **当前状态**：用户最新消息 \`#${latestTurn.ref}\` 在旧窗口尚未得到实质回答（旧窗口仅发出了换窗过渡招呼），请结合上下文先直接回答用户，再视情况推进后续事项。`
+            ? `> 3. **当前状态**：用户最新消息 \`#${latestTurn.ref}\` 在旧窗口尚无正式答复。先核对进展和已完成的工具操作，再处理尚未完成的部分。`
             : isMidTurn
               ? '> 3. **当前状态**：上一窗口在执行中途到达换窗线切入本窗口，请核对最新原话、前任笔记和验收条件后继续推进；遇到需用户拍板的取舍照常询问。'
               : '> 3. **当前状态**：上一窗口已回复完最新消息，核对无误后简短告知并等待用户下一条指示。',
@@ -401,7 +535,7 @@ export function assembleHandoff(
     const windowTurns = allTurns.slice(-dialogueTurnLimit);
     const windowStartIdx = Math.max(0, allTurns.length - dialogueTurnLimit);
     const dialogueBlocks = [];
-    if (windowTurns.length > 0) {
+    if (!separateNotes && windowTurns.length > 0) {
       dialogueBlocks.push(`## 最近完整对话滑窗（最近 ${windowTurns.length} 轮人机交互原文，旧→新，保留原始分段）`);
       for (const t of windowTurns) {
         const revTag = t.revokedReason ? ` ⚠️【原话涉及后续变更，核对范围 · ${t.revokedReason}】` : '';
@@ -445,10 +579,14 @@ export function assembleHandoff(
         }
       }
     }
-    const dialogueSection = dialogueBlocks.join('\n\n');
+    const dialogueSection = separateNotes
+      ? renderDialogue(material, dialogueTurnLimit)
+      : dialogueBlocks.join('\n\n');
 
-    const originTurn = allTurns.length > 0 && windowStartIdx > 0 ? allTurns[0] : null;
-    const earlierTurns = windowStartIdx > 1 ? allTurns.slice(1, windowStartIdx) : [];
+    // The legacy single-document interface keeps its compact trail.
+    // The worker sends the complete, separately paged user chronology.
+    const originTurn = !separateNotes && allTurns.length > 0 && windowStartIdx > 0 ? allTurns[0] : null;
+    const earlierTurns = !separateNotes && windowStartIdx > 1 ? allTurns.slice(1, windowStartIdx) : [];
     const shownTrail = earlierTurns.slice(-trailLimit);
     const droppedTrail = earlierTurns.length - shownTrail.length;
     const trailLines = [];

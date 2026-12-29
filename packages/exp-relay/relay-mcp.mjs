@@ -52,7 +52,11 @@ const TOOLS = [
         done_when: { type: 'string', description: '一句可判定的验收完成条件（满足什么才算彻底做完）。' },
         dead_ends: {
           oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }],
-          description: '附适用范围和出处。区分暂缓、已否决、某个版本试过失败。',
+          description: '附适用范围和出处。区分暂缓、已否决、某个版本试过失败。跨窗按条目增量去重合并，传空数组或空串可显式清空。',
+        },
+        open_questions: {
+          oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }],
+          description: '可选。尚未定论的疑问、反常现象或待验证观察（附出处 ref，仅留线索，不自动转为待执行任务；解决后传 [] 清空）。',
         },
         superseded_by: { type: 'string', description: '当 status=superseded 时必填：取代它的新 task_id。' },
         evidence: { type: 'array', items: { type: 'integer' }, description: '当 status=done 时必填：当前窗口内证明已完成的真实步号数组（工具步号或用户拍板步号，如 [14, 18]）。' },
@@ -100,7 +104,8 @@ const TOOLS = [
       type:'object',additionalProperties:false,required:['conversation_id','action'],
       properties: {
         conversation_id:{type:'string',description:'当前窗口完整 UUID。'},
-        action:{type:'string',enum:['search','read']},
+        action:{type:'string',enum:['search','read','windows'],
+          description:'windows 按最近顺序列出本链日志元数据（下一页把 next_cursor 传给 cursor；单传 window 或 window_ref 可看单窗真人轮数与首末原话引用）。'},
         query:{type:'string'},role:{type:'string',enum:['all','user','assistant','tool']},
         order:{type:'string',enum:['sources','recent'],description:'默认原始记录优先，recent 按时间混排。'},
         scope:{type:'string',enum:['chain','session'],description:'默认当前链，session 限当前窗口。'},
@@ -188,6 +193,8 @@ function findRecentConcurrentSessions(windowMs = 15 * 60 * 1000) {
 
 export async function handleToolCall(name, args = {}, {getQuota,spawnWorker=spawnRelayWorker}={}) {
   const explicit = String(args.conversation_id || '').trim();
+  if (name === 'history' && args.action === 'windows' && !explicit)
+    throw new Error('查窗口目录须显式传入 conversation_id。');
   if (MUTATING_TOOLS.has(name)) {
     if (!UUID_RE.test(explicit)) {
       throw new Error(`${name} 必须显式传入合法的 36 位 conversation_id（见本窗首轮 <relay_session>、交接卡片或会话目录末段），以防同工作区多会话串台。`);
@@ -246,7 +253,7 @@ export async function handleToolCall(name, args = {}, {getQuota,spawnWorker=spaw
 
 const mcpServer = createMcpStdioServer({
   name: 'exp-relay',
-  version: '0.5.0',
+  version: '0.6.0',
   tools: TOOLS,
   handleToolCall,
 });

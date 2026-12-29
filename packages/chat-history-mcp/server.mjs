@@ -193,7 +193,7 @@ export async function handleToolCall(name, args = {}) {
 
 const mcpServer = createMcpStdioServer({
   name: 'chat-history-mcp',
-  version: '1.3.0',
+  version: '1.4.0',
   tools: TOOLS,
   handleToolCall,
 });

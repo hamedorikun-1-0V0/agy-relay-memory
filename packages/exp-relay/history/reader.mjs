@@ -1,4 +1,5 @@
 import {Corpus} from './records.mjs'
+import {mediaLines} from '../lib/transcript.mjs'
 import {failure,formatLocalTimestamp} from './source.mjs'
 import {changeScope,changeText,userContext} from './users.mjs'
 
@@ -110,6 +111,8 @@ export function renderRead(c,args) {
   else head.push('已读完')
   const lines=[head.join(' | ')]
   if(obj.notice)lines.push('日志提示 '+obj.notice)
+  if(obj.reason==='USER_WITHOUT_TEXT'||(obj.role==='user'&&!obj.total))lines.push('用户消息正文为空。')
+  if(obj.media?.length)lines.push(...mediaLines(obj.media,where))
   if(alias.length)lines.push('当前分支。分叉前同号 '+alias.join('、'))
   if(obj.hasPriorRevision)lines.push('该步有历史版本，显示当前有效记录。')
   if(obj.origin)lines.push('由 '+c.short(obj.origin)+' 追到 '+caption(c,obj.link))

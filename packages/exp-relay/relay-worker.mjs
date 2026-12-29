@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { blockedDrafts, draftDirectory } from './drafts.mjs';
 import { verifyDelivery, exclusive } from './progress.mjs';
 import {
@@ -64,8 +65,31 @@ async function retryShort(label, fn, shouldRetry, delays = [350, 900]) {
   throw lastErr;
 }
 
-// Switch any Electron renderer window currently viewing `/c/<sourceConvId>` onto `/c/<newCascadeId>` via SPA router (zero white-screen reload)
-async function focusNewWindowViaCdp(sourceConvId, newCascadeId, projectId = '') {
+function probeMaxRendererWorkingSetMb() {
+  if (process.platform !== 'win32') return 0;
+  try {
+    const csv = execFileSync(
+      'tasklist.exe',
+      ['/FI', 'IMAGENAME eq Antigravity.exe', '/FO', 'CSV', '/NH'],
+      { encoding: 'utf8', windowsHide: true, timeout: 1200 }
+    );
+    let maxKb = 0;
+    for (const line of String(csv || '').trim().split(/\r?\n/)) {
+      const m = line.match(/"([^"]+)"\s*$/);
+      if (m) {
+        const kb = Number(m[1].replace(/[^0-9]/g, '')) || 0;
+        if (kb > maxKb) maxKb = kb;
+      }
+    }
+    return Number((maxKb / 1024).toFixed(1));
+  } catch {
+    return 0;
+  }
+}
+
+// Switch any Electron renderer window currently viewing `/c/<sourceConvId>` onto `/c/<newCascadeId>` via SPA router (zero white-screen reload),
+// or fall back to `location.replace` hard navigation when long-running SPA Blink/Wasm memory exceeds threshold (default 1400 MB) to recycle the renderer process.
+async function focusNewWindowViaCdp(sourceConvId, newCascadeId, projectId = '', config = {}) {
   const cdpPortFile = resolveCdpPortFile();
   if (!fs.existsSync(cdpPortFile)) return { switched: 0, reason: 'no_devtools_port_file' };
   const port = Number(fs.readFileSync(cdpPortFile, 'utf8').split(/\r?\n/)[0]);
@@ -75,7 +99,12 @@ async function focusNewWindowViaCdp(sourceConvId, newCascadeId, projectId = '') 
     signal: AbortSignal.timeout(1500),
   }).then((r) => (r.ok ? r.json() : []));
 
+  const thresholdMb = Number(config?.rendererHardReloadThresholdMb ?? 1400);
+  const maxRendererMb = thresholdMb > 0 ? probeMaxRendererWorkingSetMb() : 0;
+  const forceHardReload = thresholdMb > 0 && maxRendererMb >= thresholdMb;
+
   let switched = 0;
+  let navMode = forceHardReload ? 'hard_replace_gc' : 'spa_pushstate';
   for (const t of targets) {
     if (t.type !== 'page' || !t.webSocketDebuggerUrl) continue;
     const urlStr = String(t.url || '');
@@ -95,7 +124,9 @@ async function focusNewWindowViaCdp(sourceConvId, newCascadeId, projectId = '') 
       }, 2200);
 
       ws.addEventListener('open', () => {
-        const expr = `(() => {
+        const expr = forceHardReload
+          ? `(() => { location.replace(${JSON.stringify(nextHref)}); return 'hard_replace_gc'; })()`
+          : `(() => {
           try {
             history.pushState(null, '', ${JSON.stringify(nextRelative)});
             return 'spa_pushstate';
@@ -111,6 +142,7 @@ async function focusNewWindowViaCdp(sourceConvId, newCascadeId, projectId = '') 
         try {
           const msg = JSON.parse(String(ev.data));
           if (msg.id === 1) {
+            navMode = msg?.result?.result?.value || navMode;
             switched++;
             clearTimeout(timer);
             try { ws.close(); } catch {}
@@ -125,7 +157,7 @@ async function focusNewWindowViaCdp(sourceConvId, newCascadeId, projectId = '') 
       });
     });
   }
-  return { switched };
+  return { switched, navMode, maxRendererMb, thresholdMb };
 }
 
 function readSourceWindowAnnotationInfo(convId) {
@@ -181,35 +213,54 @@ export function saveRelayDocuments(sourceConvId,nextWindow,documents,config) {
     path:path.join(dir,'handoff-to-w'+nextWindow+kind+(i?'.part-'+(i+1):'')+'.md'),body
   }));
   const draftIndex=draftDirectory(dir,blockedDrafts(sourceConvId));
-  const transcript=make('',documents.handoffText+(draftIndex?'\n\n'+draftIndex:'')),notes=make('.notes',documents.notesText);
-  if(!transcript.length||!notes.length)throw Error('交接材料为空，未发送');
-  const pages=[...transcript,...notes];
+  const transcript=make('',documents.handoffText+(draftIndex?'\n\n'+draftIndex:''));
+  const users=documents.usersText==null?[]:make('.users',documents.usersText);
+  const notes=make('.notes',documents.notesText);
+  if(!transcript.length||!notes.length||(documents.usersText!=null&&!users.length))
+    throw Error('交接材料为空，未发送');
+  const pages=[...transcript,...users,...notes];
+  const handoffArchivePath=transcript[0].path;
+  const userPaths=users.map(n=>n.path);
+  const notesPaths=notes.map(n=>n.path);
   const backups=[];
+  let seedPromptText;
   try {
     for(const p of pages.toReversed()){
       const suffix=crypto.randomUUID(),temp=p.path+'.tmp-'+suffix,backup=p.path+'.before-'+suffix;
-      fs.writeFileSync(temp,p.body,{encoding:'utf8',flag:'wx',mode:0o600});
+      const fd=fs.openSync(temp,'wx',0o600);
       try{
-        if(fs.existsSync(p.path)){
+        try { fs.writeFileSync(fd,p.body,'utf8'); } finally { fs.closeSync(fd); }
+        const existed=fs.existsSync(p.path);
+        if(existed){
           fs.copyFileSync(p.path,backup,fs.constants.COPYFILE_EXCL);
           backups.push({target:p.path,backup});
         }
         fs.renameSync(temp,p.path);
+        // Register only pages created by this write. Never delete a page
+        // merely because it was listed in the new handoff.
+        if(!existed)backups.push({target:p.path,backup:null});
       }finally{if(fs.existsSync(temp))fs.unlinkSync(temp)}
     }
+    seedPromptText=documents.seed({
+      handoffPath:handoffArchivePath,continuationPaths:transcript.slice(1).map(n=>n.path),userPaths,notesPaths,
+    });
+    if(!seedPromptText?.trim())throw Error('交接引导为空，未发送');
   } catch (err) {
-    for (const b of backups.toReversed()) {
-      try { if (fs.existsSync(b.backup)) fs.renameSync(b.backup, b.target); } catch {}
+    const failures=[];
+    for(const b of backups.toReversed()){
+      try{
+        if(b.backup)fs.renameSync(b.backup,b.target);
+        else if(fs.existsSync(b.target))fs.unlinkSync(b.target);
+      }catch(failure){failures.push(failure)}
     }
+    if(failures.length)throw new AggregateError([err,...failures],
+      '交接写入失败，部分页面未能回滚。'+failures.map(x=>x.message).join('，'));
     throw err;
   }
-  for (const b of backups) {
-    try { fs.rmSync(b.backup, { force: true }); } catch {}
+  for(const b of backups) {
+    if(b.backup)try { fs.unlinkSync(b.backup); } catch {}
   }
-  const handoffArchivePath=transcript[0].path;
-  const notesPaths=notes.map(n=>n.path);
-  const seedPromptText=documents.seed({handoffPath:handoffArchivePath,continuationPaths:transcript.slice(1).map(n=>n.path),notesPaths});
-  return {handoffArchivePath,notesPaths,seedPromptText,pages};
+  return {handoffArchivePath,userPaths,notesPaths,seedPromptText,pages};
 }
 
 function receivedSeed(id, source) {
@@ -389,7 +440,7 @@ export async function runRelay(source, trigger = 'model', { callLsRpc = hostRpc,
     const newCascadeId = String(startRes?.cascadeId || requestedId).toLowerCase();
     log('StartCascade succeeded', { newCascadeId, srcAgentName, srcProjectId });
 
-    const { documents, handoffArchivePath, notesPaths, seedPromptText, pages } = await retryShort(
+    const { documents, handoffArchivePath, userPaths, notesPaths, seedPromptText, pages } = await retryShort(
       'prepareAndSaveRelayDocuments',
       () => {
         const docs = prepareRelayDocuments(sourceConvId, { isMidTurn: !manual, config, nextConvId: newCascadeId });
@@ -437,6 +488,8 @@ export async function runRelay(source, trigger = 'model', { callLsRpc = hostRpc,
       newCascadeId,
       seedChars: seedPromptText.length,
       handoffChars: documents.handoffText.length,
+      usersChars: documents.usersText.length,
+      userPaths,
       notesChars: documents.notesText.length,
       notesPaths,
       handoffPages: pages.length,
@@ -476,7 +529,7 @@ export async function runRelay(source, trigger = 'model', { callLsRpc = hostRpc,
     // Navigate foreground UI after SendUserCascadeMessage so sidebar entry & title exist for smooth SPA click
     if (config.autoFocusNewWindow !== false) {
       try {
-        const navRes = await focus(sourceConvId, newCascadeId, trajMeta?.projectId || '');
+        const navRes = await focus(sourceConvId, newCascadeId, trajMeta?.projectId || '', config);
         log('focusNewWindowViaCdp completed', { newCascadeId, ...navRes });
       } catch (err) {
         log('WARN focusNewWindowViaCdp error', { error: String(err) });

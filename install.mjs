@@ -9,7 +9,7 @@ import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 const FENCE_BEGIN_RE = /<!--\s*agy-relay-memory:begin\b[^>]*-->/;
 const FENCE_BLOCK_RE = /\n?<!--\s*agy-relay-memory:begin\b[^>]*-->[\s\S]*?<!--\s*agy-relay-memory:end\s*-->\n?/g;
 const DEFAULT_AGENT_NAME = 'agy-relay-default';

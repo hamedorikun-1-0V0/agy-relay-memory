@@ -37,15 +37,13 @@ function appendStateEntry(convId, entry) {
   appendLine(path.join(sessionDirOf(convId), 'state.jsonl'), entry);
 }
 
-function normalizeNoteField(val) {
+function normalizeNoteList(val) {
   if (val === undefined) return undefined;
   if (Array.isArray(val)) {
-    return val
-      .map((x) => String(x ?? '').trim())
-      .filter(Boolean)
-      .join('；');
+    return val.map((x) => String(x ?? '').trim()).filter(Boolean);
   }
-  return String(val ?? '').trim();
+  const s = String(val ?? '').trim();
+  return s ? [s] : [];
 }
 
 export function validateAndAppendState(convId, input, options) {
@@ -146,9 +144,10 @@ function appendValidated(convId, input) {
 
   const maxStepNow = currentRows.length > 0 ? currentRows[currentRows.length - 1].step : 0;
   const seq = allEntries.reduce((mx, e) => Math.max(mx, Number(e.seq) || 0), 0) + 1;
-  const confirmedDecisions = normalizeNoteField(input.confirmed_decisions);
-  const openProposals = normalizeNoteField(input.open_proposals);
-  const deadEndsNorm = normalizeNoteField(input.dead_ends);
+  const confirmedDecisions = normalizeNoteList(input.confirmed_decisions);
+  const openProposals = normalizeNoteList(input.open_proposals);
+  const deadEndsNorm = normalizeNoteList(input.dead_ends);
+  const openQuestionsNorm = normalizeNoteList(input.open_questions);
   const entry = {
     seq,
     ts: Date.now(),
@@ -163,6 +162,7 @@ function appendValidated(convId, input) {
     ...(deadEndsNorm !== undefined ? { dead_ends: deadEndsNorm } : {}),
     ...(confirmedDecisions !== undefined ? { confirmed_decisions: confirmedDecisions } : {}),
     ...(openProposals !== undefined ? { open_proposals: openProposals } : {}),
+    ...(openQuestionsNorm !== undefined ? { open_questions: openQuestionsNorm } : {}),
     ...(input.superseded_by !== undefined ? { superseded_by: String(input.superseded_by).trim() } : {}),
     ...(Array.isArray(input.evidence) ? { evidence: input.evidence.map(Number).filter(Number.isInteger) } : {}),
     ...(validAnchors !== undefined ? { anchors: validAnchors } : {}),
